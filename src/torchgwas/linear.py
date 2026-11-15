@@ -16,7 +16,7 @@ from scipy import special
 from .kernels import linear_chunk_kernel, linear_chunk_statistics
 from .preprocess import residualize_and_standardize
 from .streaming import ChunkedGenotype, _resolve_variant_range
-from .utils import choose_device, chunk_bounds
+from .utils import FLAT_STATUS, choose_device, chunk_bounds
 
 
 def _resolve_compute_dtypes(compute_dtype: str) -> tuple[np.dtype, torch.dtype]:
@@ -27,17 +27,94 @@ def _resolve_compute_dtypes(compute_dtype: str) -> tuple[np.dtype, torch.dtype]:
     raise ValueError(f"unsupported compute dtype: {compute_dtype}")
 
 
-def _device_log10_p(t_t, df_t, dtype=torch.float32):
+def _device_log10_p(t_t, df_t, dtype=torch.float32, normal=False):
     """-log10 P for a chunk's t (rows, K) at df (rows,) per variant or (rows, K) per pair, on their device.
 
     With missing phenotypes the scan's t and pair df are complete-case OLS
-    (complete_case.CompleteCasePlan); nothing is rescaled here.
+    (complete_case.CompleteCasePlan); nothing is rescaled here. normal=True:
+    t is the mixed-model z (_mixed_model_statistic) and the tail is normal.
     """
-    from .tails import neg_log10_p_device
+    from .tails import neg_log10_p_device, upper_tail_log10_from_z_device
+    if normal:
+        return upper_tail_log10_from_z_device(t_t, dtype)
     if df_t.dim() == 1:
         df_t = df_t.reshape(-1, 1)  # per variant; a (rows, K) df is already per pair
     out = torch.empty(t_t.shape, dtype=dtype, device=t_t.device)
     return neg_log10_p_device(t_t, df_t, out=out)
+
+
+def _mixed_model_scales(lmm, traits, device):
+    """sqrt(c2) and the pseudo-phenotype SD per trait as float32 device tensors; (None, None) without lmm."""
+    if lmm is None:
+        return None, None
+    scale = torch.as_tensor(np.asarray(lmm.trait_scale, dtype=np.float32), device=device)
+    beta = torch.as_tensor(np.asarray(lmm.beta_scale, dtype=np.float32), device=device)
+    if scale.shape != (traits,) or beta.shape != (traits,):
+        raise ValueError('the mixed-model scales must have one entry per trait of this scan')
+    return scale, beta
+
+
+def _mixed_model_statistic(t_t, beta_t, status_t, n_minus_2, df_t, scale, beta_scale, rescale=True, pair_df=None):
+    """In place on the device: t -> z = t sqrt(c2) sqrt((n - 2) / df), beta -> g'e / g'g (null_model).
+
+    n - 2 and df are the variant's (n_minus_2, df_t), or with pair_df (chunk x
+    K, from a complete-case plan: each trait tested on its own observed
+    samples, missing_phenotype='exact') each pair's own: df = pair_df and
+    n - 2 = pair_df plus the covariate rank (n_minus_2 - df_t).
+
+    Returns the status with FLAT_STATUS where it was 2 (invariant) with df > 0
+    (monomorphic, or explained by the covariates), whose z and beta are set to
+    0; with df <= 0 (too few called samples) a variant stays invalid, NaN.
+    rescale=False only flags and zeroes those: JAGWAS forms its own scores
+    from the plain t (_joint_mixed_model).
+    """
+    flat = ((status_t == 2) & (df_t > 0)).unsqueeze(1)
+    if rescale:
+        if pair_df is None:
+            ratio = (n_minus_2 / df_t).unsqueeze(1)
+        else:
+            ratio = (pair_df + (n_minus_2 - df_t).unsqueeze(1)) / pair_df
+        t_t.mul_(scale).mul_(torch.sqrt(ratio))
+        if beta_t is not None:
+            beta_t.mul_(beta_scale)
+    t_t.masked_fill_(flat, 0.0)
+    if beta_t is not None:
+        beta_t.masked_fill_(flat, 0.0)
+    return torch.where(flat.squeeze(1), torch.full_like(status_t, FLAT_STATUS), status_t)
+
+
+def _complete_case_pair_df(complete_case, pair_df):
+    """pair_df when it comes from complete-case OLS (each trait on its own samples), else None.
+
+    The mixed-model statistic takes each pair's own n - 2 and df there; the
+    release's imputed rescaling (ImputedPlan) keeps the variant's.
+    """
+    return pair_df if complete_case is not None and getattr(complete_case, "needs_calls", True) else None
+
+
+def _lmm_rescales(lmm, reduction):
+    """Whether the mixed-model scan rescales t into TorchGWAS2's z (_mixed_model_statistic).
+
+    Not for JAGWAS, which forms its own scores from the plain t, nor for the
+    exact score test, whose plan has already left z in t (exact_score.py).
+    """
+    return getattr(reduction, 'mode', None) != 'jagwas' and getattr(lmm, 'exact_score', None) is None
+
+
+def _joint_mixed_model(reduction, scale, n_minus_2):
+    """reduce() keywords giving JAGWAS the mixed-model scale: it scores the plain t itself."""
+    if scale is None or getattr(reduction, 'mode', None) != 'jagwas':
+        return {}
+    return dict(mixed_model=(scale, n_minus_2))
+
+
+def _invalid_rows(status):
+    """Variants reported as NaN: any nonzero status but FLAT_STATUS (host side, one byte per variant)."""
+    return (status != 0) & (status != FLAT_STATUS)
+
+
+def _invariant_count(status):
+    return int(np.count_nonzero((status == 2) | (status == FLAT_STATUS)))
 
 
 MISSING_PHENOTYPE = ("impute", "exact")
@@ -367,12 +444,22 @@ def _packed_bed_cuda_iterator(
     chunk_observer=None,
     log10_p=None,
     complete_case=None,
+    lmm=None,
+    result_leases=None,
 ) -> Iterator[tuple[int, int, np.ndarray, np.ndarray, np.ndarray | None]]:
     """Overlap packed BED reads, H2D, fused GPU decode, OLS, and result copies.
 
     log10_p (compute_log10_p in linear_scan_streaming_chunks): -log10 P is
     computed on the device, staged with beta and t, and follows p in the chunk.
     A per-variant reduction (min-p) stages its kept pairs' -log10 P and df.
+
+    lmm (null_model.MixedModelStatistic): t becomes the mixed-model z and beta
+    g'e/g'g on the device, -log10 P takes the normal tail, and a variant with
+    no variation left reports beta = z = 0, p = 1 (_mixed_model_statistic).
+
+    result_leases (result_leases.ResultLeases): chunks are views into the
+    pinned result ring, and a slot is refilled only once its consumer's writer
+    threads have released it (storage's back-pressure on the scan).
 
     complete_case (complete_case.CompleteCasePlan, missing phenotypes): the
     chunk is unpacked and scanned by _dosage_statistics with complete-case
@@ -401,6 +488,7 @@ def _packed_bed_cuda_iterator(
     n_samples, n_traits = pheno_proc.shape
     covariate_rank = 0 if q_matrix is None else q_matrix.shape[1]
     df = n_samples - covariate_rank - 2
+    lmm_scale, lmm_beta = _mixed_model_scales(lmm, n_traits, torch_device)
     workers = int(reader_workers or getattr(genotype, "reader_workers", 1))
     depth = max(3, workers + 2)
     bytes_per_variant = int(getattr(genotype, "_bytes_per_variant"))
@@ -476,13 +564,18 @@ def _packed_bed_cuda_iterator(
     for begin in range(0, n_traits, column_block):
         stop = min(begin + column_block, n_traits)
         if whole_rows:
-            columns = torch.as_tensor(np.ascontiguousarray(pheno_proc[:, begin:stop]),
-                                      dtype=torch.float32, device=torch_device)
+            columns = (pheno_proc[:, begin:stop].to(device=torch_device, dtype=torch.float32)
+                       if isinstance(pheno_proc, torch.Tensor) else
+                       torch.as_tensor(np.ascontiguousarray(pheno_proc[:, begin:stop]),
+                                       dtype=torch.float32, device=torch_device))
             design_t[positions_t, begin:stop] = columns
         else:
             columns = phenotype_t[:, begin:stop]
-            columns.copy_(torch.as_tensor(
-                np.ascontiguousarray(pheno_proc[:, begin:stop])))
+            if isinstance(pheno_proc, torch.Tensor):
+                columns.copy_(pheno_proc[:, begin:stop])  # device to device
+            else:
+                columns.copy_(torch.as_tensor(
+                    np.ascontiguousarray(pheno_proc[:, begin:stop])))
         torch.sum(columns * columns, dim=0, out=phenotype_ss_t[begin:stop])
     if selected_samples is None or whole_rows:
         sample_byte_indices_t = None
@@ -590,6 +683,9 @@ def _packed_bed_cuda_iterator(
             for _ in range(result_depth)
         ]
     )
+    if result_leases is not None:
+        for slot in range(result_depth):
+            result_leases.lend(slot, beta_host[slot], t_host[slot], None if logp_host is None else logp_host[slot])
     result_done = [torch.cuda.Event(enable_timing=profiling)
                    for _ in range(result_depth)]
     # Timing events are indexed by *result* slot, not device slot, and are kept
@@ -688,12 +784,12 @@ def _packed_bed_cuda_iterator(
         df_chunk = df_host[result_slot][:count].numpy().copy()
         pair_chunk = None if pair_host is None else pair_host[result_slot][:count].numpy().copy()
         n_missing = int(np.count_nonzero(status_chunk == 1))
-        n_invariant = int(np.count_nonzero(status_chunk == 2))
+        n_invariant = _invariant_count(status_chunk)
         if n_missing or n_invariant:
             with exclusion_lock:
                 genotype._last_scan_exclusion_counts["missing"] += n_missing
                 genotype._last_scan_exclusion_counts["invariant"] += n_invariant
-        if borrow_results:
+        if borrow_results or result_leases is not None:
             # Views into the ring, not copies. Safe by the loop's own ordering:
             # slot `i % result_depth` is overwritten at iteration
             # `i + result_depth`, and the main loop calls `.result()` on that
@@ -718,7 +814,7 @@ def _packed_bed_cuda_iterator(
             # copies out of the pinned ring, which at K=2048 over 300,000
             # variants is 4.9 GB of host memcpy.
             timings["result_copy_seconds"] += time.perf_counter() - finish_started
-        invalid = status_chunk != 0
+        invalid = _invalid_rows(status_chunk)
         if np.any(invalid):
             beta_chunk[invalid, :] = np.nan
             t_chunk[invalid, :] = np.nan
@@ -812,6 +908,12 @@ def _packed_bed_cuda_iterator(
             if complete_case is not None and not gathers_calls:
                 # The imputed rescaling, after any backend (ImputedPlan).
                 pair_t = complete_case.correct(None, None, None, None, None, df_t, beta_t, t_t)
+            if lmm_scale is not None:
+                # n - 2 = df + rank: the variant's called samples less two.
+                status_t = _mixed_model_statistic(t_t, beta_t, status_t, df_t + covariate_rank, df_t,
+                                                  lmm_scale, lmm_beta,
+                                                  rescale=_lmm_rescales(lmm, reduction),
+                                                  pair_df=_complete_case_pair_df(complete_case, pair_t))
             index_t = None
             logp_t = None
             if reduction is not None:
@@ -823,14 +925,18 @@ def _packed_bed_cuda_iterator(
                     reduction_width,
                     **({} if log10_p is None else dict(
                         log10_p=(None if pair_t is None else pair_t[:count], logp_dtype))),
-                    **_joint_pair_df(reduction, None if pair_t is None else pair_t[:count]))
+                    **_joint_pair_df(reduction, None if pair_t is None else pair_t[:count]),
+                    **_joint_mixed_model(reduction, lmm_scale, df_t[:count] + covariate_rank))
                 if kept:
                     logp_t, pair_t = kept
             elif log10_p is not None:
-                logp_t = _device_log10_p(t_t[:count], (df_t if pair_t is None else pair_t)[:count], logp_dtype)
+                logp_t = _device_log10_p(t_t[:count], (df_t if pair_t is None else pair_t)[:count], logp_dtype,
+                                         normal=lmm_scale is not None)
             if profiling:
                 compute_end[result_slot].record(compute_stream)
             compute_done[device_slot].record(compute_stream)
+            if result_leases is not None:
+                result_leases.wait_free(result_slot)   # its previous chunk is on disk
 
             with torch.cuda.stream(result_stream):
                 result_stream.wait_event(compute_done[device_slot])
@@ -934,10 +1040,14 @@ def linear_scan_streaming(
     prefetch_chunks: int | None = None,
     return_log10_p: bool = False,
     missing_phenotype: str = "impute",
+    lmm=None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray | None]:
-    """As linear_scan; the third array is -log10 P (FP64) with return_log10_p."""
+    """As linear_scan; the third array is -log10 P (FP64) with return_log10_p.
+
+    lmm: the mixed-model statistic (linear_scan_streaming_chunks), on any device.
+    """
     requested_device = choose_device(device)
-    if (
+    if lmm is not None or (
         requested_device.type == "cuda"
         and compute_dtype == "float32"
         and (hasattr(genotype, "iter_packed_chunks") or getattr(genotype, "supports_fused_qc", False))
@@ -954,6 +1064,7 @@ def linear_scan_streaming(
             missing_phenotype=missing_phenotype,
             compute_p_values=not return_log10_p,
             compute_log10_p=return_log10_p,
+            lmm=lmm,
         )
         n_markers = genotype.shape[1]
         n_traits = phenotype.shape[1]
@@ -1346,7 +1457,48 @@ def _default_chunk_variants(genotype, device, n_samples, n_markers, n_traits,
     return max(1, min(derived, n_markers))
 
 
-def linear_scan_streaming_chunks(
+def linear_scan_streaming_chunks(genotype, phenotype, covariates, *args, lmm=None, **kwargs):
+    """Stream association chunks (see _linear_scan_streaming_chunks); `lmm` gives the mixed-model statistic.
+
+    lmm (null_model.MixedModelStatistic, for these phenotype columns): the
+    phenotype is step 1's pseudo-phenotype c1 P y, and every chunk's t becomes
+    z = t sqrt(c2) sqrt((n - 2) / df), with n the variant's own observed
+    samples, beta is restated on the pseudo-phenotype's scale, p and -log10 P
+    are normal tails, and a variant with no variation left has beta = z = 0,
+    p = 1. Full output, significant pairs (selected on z, with
+    NormalSignificantPairs; p is not formed for them, their writer takes it
+    from z), min-p (min_p.MinPReduction(normal_tail=True): the largest |z|)
+    and JAGWAS (the mixed-model scores, with R the null model's residuals'
+    correlation: the scanned panel's).
+
+    Every route forms all of it in torch on the scan's device, before the
+    chunk leaves it: the chunks arrive final.
+    """
+    if lmm is None:
+        return _linear_scan_streaming_chunks(genotype, phenotype, covariates, *args, **kwargs)
+    import inspect
+    bound = inspect.signature(_linear_scan_streaming_chunks).bind(genotype, phenotype, covariates, *args, **kwargs)
+    bound.apply_defaults()
+    options = bound.arguments
+    reduction = options['reduction']
+    if (reduction is not None and not getattr(reduction, 'normal_tail', False)
+            and getattr(reduction, 'mode', None) != 'jagwas'):
+        raise ValueError('the mixed-model statistic takes min_p.MinPReduction(normal_tail=True) or JAGWAS, not '
+                         f'{getattr(reduction, "mode", reduction)!r}')
+    if options['significance'] is not None:
+        options['compute_p_values'] = False
+    options['_lmm'] = lmm
+    if options['compute_p_values'] and not options['compute_log10_p']:
+        # p from the device's normal tail: the host's would be the t tail.
+        options['compute_log10_p'] = True
+        iterator, q_matrix = _linear_scan_streaming_chunks(**options)
+        if reduction is not None:  # (start, end, beta, z, p, index, -log10 P, df)
+            return (chunk[:6] for chunk in iterator), q_matrix
+        return (chunk[:5] + chunk[6:] for chunk in iterator), q_matrix
+    return _linear_scan_streaming_chunks(**options)
+
+
+def _linear_scan_streaming_chunks(
     genotype: ChunkedGenotype,
     phenotype: np.ndarray,
     covariates: np.ndarray | None,
@@ -1376,6 +1528,8 @@ def linear_scan_streaming_chunks(
     log10_p_dtype: str = "float64",
     _complete_case_plan=None,
     missing_phenotype: str = "impute",
+    _lmm=None,
+    _result_leases=None,
 ) -> tuple[
     Iterator[tuple[int, int, np.ndarray, np.ndarray, np.ndarray | None]],
     np.ndarray | None,
@@ -1439,12 +1593,20 @@ def linear_scan_streaming_chunks(
         # samples (complete-case OLS, complete_case.py).
         pheno_proc, q_matrix, phenotype_observed_counts, *plan = residualize_and_standardize(
             phenotype, covariates, device=torch_device,
+            # A device panel (the null model's pseudo-phenotypes) is adjusted there and stays.
+            keep_on_device=isinstance(phenotype, torch.Tensor),
             return_observed_counts=True,
             _prevalidated_observed_counts=_prevalidated_observed_counts,
             _prevalidated_covariate_basis=_prevalidated_covariate_basis,
             column_groups=getattr(reduction, "column_groups", None),
             **_missing_options(missing_phenotype, jagwas_panel))
         complete_case = plan[0] if plan else None
+    exact_score = getattr(_lmm, 'exact_score', None)
+    if exact_score is not None and not hasattr(complete_case, 'model'):
+        # missing_phenotype='exact' under the mixed model: the exact score test,
+        # as the scan's plan, around its complete-case plan (exact_score.py).
+        complete_case = exact_score.plan(complete_case, q_matrix, pheno_proc.shape[0], pheno_proc.shape[1],
+                                         torch_device)
     if already_processed:
         phenotype_observed_counts = (np.full(
             pheno_proc.shape[1], pheno_proc.shape[0], dtype=np.int64)
@@ -1534,6 +1696,8 @@ def linear_scan_streaming_chunks(
                 chunk_observer=_chunk_observer,
                 log10_p=log10_p,
                 complete_case=complete_case,
+                lmm=_lmm,
+                result_leases=_result_leases,
             )),
             q_matrix,
         )
@@ -1555,11 +1719,13 @@ def linear_scan_streaming_chunks(
                                     chunk_size_selector=_chunk_size_selector,
                                     chunk_observer=_chunk_observer, return_beta=return_beta,
                                     shared_loader=_shared_loader, log10_p=log10_p,
-                                    complete_case=complete_case)), q_matrix
+                                    complete_case=complete_case, lmm=_lmm,
+                                    result_leases=_result_leases)), q_matrix
 
     if _shared_loader is not None:
         raise ValueError('Shared decode applies only to the native dosage pipeline')
     pheno_t = torch.as_tensor(pheno_proc, dtype=torch_dtype, device=torch_device)
+    lmm_scale, lmm_beta = _mixed_model_scales(_lmm, pheno_proc.shape[1], torch_device)
     q_t = None if q_matrix is None else torch.as_tensor(q_matrix, dtype=torch_dtype, device=torch_device)
 
     def _iterator() -> Iterator[tuple[int, int, np.ndarray, np.ndarray, np.ndarray | None]]:
@@ -1592,6 +1758,12 @@ def linear_scan_streaming_chunks(
             beta_t, t_chunk_t, df_chunk_t, *pair = linear_chunk_statistics(
                 geno_t, pheno_t, q_t, df, covariate_rank=covariate_rank, complete_case=complete_case)
             pair_t = pair[0] if pair else None
+            if lmm_scale is not None:
+                # No status word here: a variant without variation arrives as a NaN row.
+                status_t = ((torch.isnan(t_chunk_t).all(1) & (df_chunk_t > 0)) * 2).to(torch.uint8)
+                _mixed_model_statistic(t_chunk_t, beta_t, status_t, df_chunk_t + covariate_rank, df_chunk_t,
+                                       lmm_scale, lmm_beta, rescale=_lmm_rescales(_lmm, reduction),
+                                       pair_df=_complete_case_pair_df(complete_case, pair_t))
             if reduction is not None:
                 # This backend has no per-variant status word -- degenerate
                 # variants arrive as NaN rather than as a flag -- so pass an
@@ -1602,7 +1774,8 @@ def linear_scan_streaming_chunks(
                 beta_t, t_chunk_t, index_t, _, _, *kept_pairs = reduction.reduce(
                     beta_t, t_chunk_t, clear, df_chunk_t, width,
                     **({} if log10_p is None else dict(log10_p=(pair_t, _log10_p_dtype(log10_p)))),
-                    **_joint_pair_df(reduction, pair_t))
+                    **_joint_pair_df(reduction, pair_t),
+                    **_joint_mixed_model(reduction, lmm_scale, df_chunk_t + covariate_rank))
                 index_chunk = index_t.cpu().numpy()
             beta_chunk = beta_t.cpu().numpy() if return_beta else None
             t_chunk = t_chunk_t.cpu().numpy()
@@ -1622,7 +1795,7 @@ def linear_scan_streaming_chunks(
             chunk_df = df_chunk[:, None] if pair_t is None else pair_t.cpu().numpy()
             if log10_p is not None:
                 logp_chunk = _device_log10_p(t_chunk_t, df_chunk_t if pair_t is None else pair_t,
-                                             _log10_p_dtype(log10_p)).cpu().numpy()
+                                             _log10_p_dtype(log10_p), normal=lmm_scale is not None).cpu().numpy()
                 result = (start, end, beta_chunk, t_chunk,
                           _p_from_log10(logp_chunk) if compute_p_values else None, logp_chunk)
             else:

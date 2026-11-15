@@ -184,7 +184,7 @@ class CompleteCasePlan:
         return state
 
     def correct(self, centered, sum_squares, projections, products, phenotype_ss, variant_df,
-                beta, t, *, calls_observed=None, missing_products=None):
+                beta, t, *, calls_observed=None, missing_products=None, subset_sums=False):
         """Replace the missing traits' beta and t with complete-case OLS; return the (chunk, K) pair df.
 
         centered (chunk, n): the scan's centred calls (missing calls zero);
@@ -196,7 +196,9 @@ class CompleteCasePlan:
         those samples, or None when every call is observed.
         beta and t (chunk, K) are updated in place. missing_products
         (chunk, J), the products of the plan's traits alone, may stand in for
-        products.
+        products. subset_sums=True also returns, per plan trait, the call
+        sums over its own samples S: sum_S g^2 (chunk, J) and Z_S^T g
+        (chunk, J, r) (exact_score.ExactScorePlan).
         """
         import torch
         device = centered.device
@@ -206,6 +208,9 @@ class CompleteCasePlan:
         patterns = len(self.rows)
         rss = torch.empty((chunk, patterns), dtype=torch.float64, device=device)
         df = torch.empty((chunk, patterns), dtype=torch.float64, device=device)
+        if subset_sums:
+            kept_ss = torch.empty((chunk, patterns), dtype=torch.float64, device=device)
+            kept_u = torch.empty((chunk, patterns, rank), dtype=torch.float64, device=device)
         sum_squares = sum_squares.double()
         projections = projections.double()
         # Calls missing anywhere in the variant: n less its observed calls.
@@ -233,6 +238,9 @@ class CompleteCasePlan:
                         lost &= segment['valid'].bool()
                     absent += lost.sum(-1).double()
             u = projections[:, None, :] - u
+            if subset_sums:
+                kept_ss.index_copy_(1, group['patterns'], sum_squares[:, None] - s2)
+                kept_u.index_copy_(1, group['patterns'], u)
             quadratic = torch.einsum('cpr,prs,cps->cp', u, group['inverse'], u)
             samples = group['observed'][None, :].expand(chunk, count)
             if calls_observed is not None:
@@ -256,6 +264,8 @@ class CompleteCasePlan:
         t.index_copy_(1, traits, torch.where(valid, kept_t, nan).to(t.dtype))
         pair_df = variant_df.to(torch.float32)[:, None].expand(chunk, self.n_traits).clone()
         pair_df.index_copy_(1, traits, df.to(torch.float32))
+        if subset_sums:
+            return pair_df, kept_ss[:, which], kept_u[:, which]
         return pair_df
 
 

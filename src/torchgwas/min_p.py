@@ -40,8 +40,16 @@ class MinPReduction(VariantReduction):
 
     stages_log10_p = True
 
-    def __init__(self):
+    def __init__(self, normal_tail=False):
         super().__init__("min-p")
+        # The mixed-model z (null_model): every pair's tail is the normal one.
+        self.normal_tail = bool(normal_tail)
+
+    def _log10_p(self, t, pair_df, dtype):
+        from .tails import neg_log10_p_device, upper_tail_log10_from_z_device
+        if self.normal_tail:
+            return upper_tail_log10_from_z_device(t, dtype)
+        return neg_log10_p_device(t, pair_df, out=torch.empty(t.shape, dtype=dtype, device=t.device))
 
     def host_buffers(self, chunk_size: int, width: int, pin_memory: bool = True,
                      log10_p_dtype=None):
@@ -66,16 +74,14 @@ class MinPReduction(VariantReduction):
         """
         if log10_p is None:
             return super().reduce(beta, t, status, variant_df, width)
-        from .tails import neg_log10_p_device
         pair_df, dtype = log10_p
         if pair_df is None:
             kept = super().reduce(beta, t, status, variant_df, width)
             # The winners only: one df per variant, shared by its traits.
             pair_df = variant_df.reshape(-1, 1).expand(kept[1].shape)
-            logp = neg_log10_p_device(kept[1], pair_df,
-                                      out=torch.empty(kept[1].shape, dtype=dtype, device=t.device))
+            logp = self._log10_p(kept[1], pair_df, dtype)
             return (*kept, logp, pair_df.float().contiguous())
-        scores = neg_log10_p_device(t, pair_df, out=torch.empty(t.shape, dtype=torch.float64, device=t.device))
+        scores = self._log10_p(t, pair_df, torch.float64)
         # Same NaN discipline as VariantReduction.reduce: a NaN would sort
         # above every finite value, so it is replaced rather than compared.
         scores.nan_to_num_(nan=float("-inf"))
@@ -94,9 +100,8 @@ class MinPReduction(VariantReduction):
         largest |t| with VariantReduction's rules; this adds the winners'
         -log10 P at the variant df, so the result is reduce()'s tuple.
         """
-        from .tails import neg_log10_p_device
         pair_df = variant_df.reshape(-1, 1).expand(t.shape)
-        logp = neg_log10_p_device(t, pair_df, out=torch.empty(t.shape, dtype=dtype, device=t.device))
+        logp = self._log10_p(t, pair_df, dtype)
         return (beta, t, index, status, variant_df, logp, pair_df.float().contiguous())
 
     def merge(self, running, incoming, trait_offset: int):

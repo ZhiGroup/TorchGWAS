@@ -33,7 +33,7 @@ def write_trait_tiled_sumstats(directory, *, n_variants, trait_names, n_samples,
                                df, trait_block, devices, reader_workers, scan_factory,
                                block_bytes=None, queue_depth=3, fsync=True, store_beta=True,
                                before_publish=None, on_write_progress=None, on_writer_open=None,
-                               trait_df=None, extra_manifest=None):
+                               trait_df=None, extra_manifest=None, store_log10_p=True):
     """Run independent full scans per trait tile, with a shared reader budget.
 
     trait_df: per-trait df for a panel with missing phenotypes (the
@@ -90,7 +90,8 @@ def write_trait_tiled_sumstats(directory, *, n_variants, trait_names, n_samples,
                 list(trait_names[offset:offset+width]),n_samples,
                 df if trait_df is None else trait_df[offset:offset+width],
                 block_bytes=block_bytes,queue_depth=queue_depth,fsync=fsync,
-                borrow_chunks=False,store_beta=store_beta,store_variant_df=trait_df is None,
+                borrow_chunks=False,store_beta=store_beta,store_log10_p=store_log10_p,
+                store_variant_df=trait_df is None,
                 on_write_progress=(None if on_write_progress is None else
                     lambda event,offset=offset,width=width: on_write_progress(replace(event,
                         trait_range=(offset,offset+width),device=device))))
@@ -106,11 +107,11 @@ def write_trait_tiled_sumstats(directory, *, n_variants, trait_names, n_samples,
                     # P (six long) the writer computes it. With per-trait df
                     # (missing phenotypes) no df is read: (start, end, beta,
                     # t, p, -log10 P).
-                    if len(chunk) not in (6,7):
+                    if len(chunk) not in (5,6,7):
                         raise ValueError('Full trait tiles require scan df metadata')
                     start,end,beta,t_stat=chunk[:4]
                     if trait_df is not None:
-                        variant_df,logp=None,chunk[5]
+                        variant_df,logp=None,(chunk[5] if len(chunk)>5 else None)   # None: -log10 P not stored
                     else:
                         variant_df=chunk[-1];logp=chunk[5] if len(chunk)==7 else None
                     writer.write_chunk(start,end,beta,t_stat,logp,variant_df=variant_df if trait_df is None else None)
@@ -144,7 +145,7 @@ def write_trait_tiled_sumstats(directory, *, n_variants, trait_names, n_samples,
         before_publish()
     manifest=dict(format='torchgwas-binary-sumstats',version=2,layout='trait_tiles',
         shape=[int(n_variants),len(trait_names)],dtype='float32',byte_order='little',
-        arrays=['beta','t_stat','neg_log10_p'] if store_beta else ['t_stat','neg_log10_p'],traits=list(trait_names),
+        arrays=(['beta'] if store_beta else [])+['t_stat']+(['neg_log10_p'] if store_log10_p else []),traits=list(trait_names),
         n_samples=int(n_samples),tiles=completed,
         **(dict(df=dict(layout='per_tile'),
                 p_value='not stored; two-sided Student t using the matching tile df sidecar')

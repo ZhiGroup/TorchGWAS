@@ -7,8 +7,9 @@ from pathlib import Path
 from dataclasses import dataclass
 import json,os,time
 import numpy as np
+import torch
 from scipy import special
-from .tails import upper_tail_log10_from_t
+from .tails import upper_tail_log10_from_t, upper_tail_log10_from_z
 
 
 @dataclass(frozen=True)
@@ -77,12 +78,15 @@ def write_indexed_sumstats(directory,marker_names,trait_names,n_samples,chunks,
                            *,kind,df,chi2_df=None,extra_manifest=None,
                            p_value_threshold=None,variant_metadata=None,fsync=True,store_beta=True,before_publish=None,
                            on_chunk_written=None,partition_for_range=None,variant_offset=0,live_progress=None,
-                           coalesce_rows=None,variant_source=None,embed_variant_ids=None,coalesce_bytes=None):
+                           coalesce_rows=None,variant_source=None,embed_variant_ids=None,coalesce_bytes=None,
+                           normal_tail=False):
  """variant_source (variant_source.variant_source_record): rows keep their
  variant_index and the manifest records the input they index; the IDs and
  variant metadata are then the genotype's own and are not rewritten.
  embed_variant_ids forces variant_ids.npy (and variant_metadata.npz) into the
- store; the default embeds only when no source is recorded."""
+ store; the default embeds only when no source is recorded.
+ normal_tail: t_stat is a standard normal statistic (the mixed-model z,
+ null_model), so -log10 P is its normal tail, not Student's at df."""
  if on_chunk_written is not None and (not callable(on_chunk_written) or kind not in ('jagwas','significant')):
   raise ValueError('Indexed chunk completion requires a callback and streaming jagwas/significant output')
  if live_progress is not None:
@@ -157,7 +161,9 @@ def write_indexed_sumstats(directory,marker_names,trait_names,n_samples,chunks,
    on_chunk_written(IndexedChunkWrite(int(start),int(end),kind,count,size,name,
                     began,time.perf_counter(),bool(fsync and name is not None),partition,
                     (int(start)+variant_offset,int(end)+variant_offset)))
- critical=(abs(float(special.stdtrit(df,p_value_threshold/2))) if p_value_threshold is not None else None)
+ critical=(None if p_value_threshold is None else
+           abs(float(torch.special.ndtri(torch.tensor(p_value_threshold/2,dtype=torch.float64)))) if normal_tail else
+           abs(float(special.stdtrit(df,p_value_threshold/2))))
  # Set once a per-variant reduction's parts carry their pairs' own df.
  pair_df_parts=False
  iterator=iter(chunks)
@@ -198,7 +204,8 @@ def write_indexed_sumstats(directory,marker_names,trait_names,n_samples,chunks,
     if store_beta:values['beta']=np.asarray(beta)
     values.update(t_stat=np.asarray(t),df=np.broadcast_to(np.asarray(_chunk_df),np.asarray(t).shape).copy())
     # The exact tail at each pair's own df, on the host: pairs are few.
-    values['neg_log10_p']=upper_tail_log10_from_t(values['t_stat'],values['df']).astype(np.float32)
+    values['neg_log10_p']=(upper_tail_log10_from_z(values['t_stat']) if normal_tail else
+                           upper_tail_log10_from_t(values['t_stat'],values['df'])).astype(np.float32)
     if live_progress is not None:live_progress.begin_emit()
     part=add(values,start,end)
     completed(start,end,began,part,partition)
@@ -232,7 +239,8 @@ def write_indexed_sumstats(directory,marker_names,trait_names,n_samples,chunks,
    trait_index=np.asarray(chunk[5])[vi,ti] if kind=='reduced' else ti
    selected_t=t[vi,ti]
    add({'variant_index':(start+vi).astype(np.int64),'trait_index':np.asarray(trait_index,dtype=np.int64),'beta':beta[vi,ti],'t_stat':selected_t,
-        'neg_log10_p':upper_tail_log10_from_t(selected_t,df).astype(np.float32)},start,end)
+        'neg_log10_p':(upper_tail_log10_from_z(selected_t) if normal_tail else
+                       upper_tail_log10_from_t(selected_t,df)).astype(np.float32)},start,end)
   for waiting in list(lanes.values()):
    for lane in waiting:flush(lane)
  except BaseException:

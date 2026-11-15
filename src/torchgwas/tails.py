@@ -30,6 +30,8 @@ at |t| = 38 -- so the continued fraction is the accuracy, not a refinement.
 
 from __future__ import annotations
 
+import math
+
 import numpy as np
 from scipy import special
 
@@ -133,6 +135,23 @@ def log_two_sided_t_sf(t, df):
 def upper_tail_log10_from_t(t, df):
     """`-log10 P(|T| > |t|)`, the quantity a Manhattan plot actually shows."""
     return -log_two_sided_t_sf(t, df) / np.log(10.0)
+
+
+def upper_tail_log10_from_z(z):
+    """`-log10 P(|Z| > |z|)` for a standard normal statistic, in FP64 (NaN stays NaN).
+
+    The mixed-model statistic's tail (null_model): -(log 2 + log Phi(-|z|)) / ln 10,
+    exact far beyond where 2 Phi(-|z|) underflows.
+    """
+    import torch
+    return upper_tail_log10_from_z_device(torch.as_tensor(np.asarray(z, dtype=np.float64))).numpy()
+
+
+def upper_tail_log10_from_z_device(z, dtype=None):
+    """upper_tail_log10_from_z for a tensor, on its device: FP64 inside, `dtype` (default z's) out."""
+    import torch
+    tail = -(math.log(2.0) + torch.special.log_ndtr(-z.to(torch.float64).abs())) / math.log(10.0)
+    return tail.to(z.dtype if dtype is None else dtype)
 
 
 # -- the same thing on the device -------------------------------------------

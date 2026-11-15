@@ -4,6 +4,7 @@ import inspect
 import numpy as np
 import pytest
 import torch
+from torchgwas import linear
 from torchgwas.native_scan import dosage_cuda_iterator
 from torchgwas.reduce import JagwasReduction
 from torchgwas.owned_result_work import owned_result_work,owned_result_copy_service
@@ -43,7 +44,8 @@ def test_exact_finish_returns_index_releases_df_and_invalidates_rows(borrowed):
         def synchronize(self):pass
     # A slot's arrays as result_slot carves them for the chunk's 4 rows.
     namespace=dict(np=np,result_done=[Ready()],result_views=[{4:buffers}],borrow_results=borrowed,
-        reduction=JagwasReduction(),compute_p_values=False,profiling=False,return_df=False)
+        reduction=JagwasReduction(),compute_p_values=False,profiling=False,return_df=False,
+        _invalid_rows=linear._invalid_rows,_invariant_count=linear._invariant_count,result_leases=None)
     exec(compile(ast.Module(body=[body],type_ignores=[]),'exact_native_finish','exec'),namespace)
     emitted,missing,invariant,times=namespace['finish'](0,45,49)
     assert emitted[:2]==(45,49) and emitted[4] is None

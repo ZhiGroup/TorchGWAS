@@ -35,10 +35,13 @@ def _phenotype_column_mask_device(block, device):
     """
     import torch
     import warnings
-    with warnings.catch_warnings():
-        # A read-only memory map is fine: the block is only read, on its way to the GPU.
-        warnings.filterwarnings('ignore', message='The given NumPy array is not writable')
-        values = torch.as_tensor(np.ascontiguousarray(block), device=device)
+    if isinstance(block, torch.Tensor):
+        values = block                  # already on the device (the null model's pseudo-phenotypes)
+    else:
+        with warnings.catch_warnings():
+            # A read-only memory map is fine: the block is only read, on its way to the GPU.
+            warnings.filterwarnings('ignore', message='The given NumPy array is not writable')
+            values = torch.as_tensor(np.ascontiguousarray(block), device=device)
     if torch.isinf(values).any():
         raise ValueError("phenotype contains infinite values")
     observed = ~torch.isnan(values)
@@ -52,6 +55,12 @@ def _phenotype_column_mask_device(block, device):
     return keep.cpu().numpy(), counts.cpu().numpy().astype(np.int64), missing
 
 
+def _is_device_tensor(values):
+    """A torch tensor (the null model's pseudo-phenotypes, left on the scan's device)."""
+    import torch
+    return isinstance(values, torch.Tensor)
+
+
 def _phenotype_qc(phenotype, *, dtype, device, block_bytes=512 << 20):
     """Keep mask, observed counts and missing cells over column blocks on `device`.
 
@@ -62,9 +71,10 @@ def _phenotype_qc(phenotype, *, dtype, device, block_bytes=512 << 20):
     keep = np.empty(k, dtype=bool)
     counts = np.empty(k, dtype=np.int64)
     missing = 0
+    on_device = _is_device_tensor(phenotype)
     for start in range(0, k, width):
         end = min(start + width, k)
-        block = np.asarray(phenotype[:, start:end], dtype=dtype)
+        block = phenotype[:, start:end] if on_device else np.asarray(phenotype[:, start:end], dtype=dtype)
         keep[start:end], counts[start:end], cells = _phenotype_column_mask_device(block, device)
         missing += cells
     return keep, counts, missing
@@ -206,18 +216,21 @@ def prepare_inputs_for_prep(
     # lazy: `asarray` would run its __array__, which copies every kept row of
     # every trait -- 800 GB at 100,000 subjects and 2,000,000 traits. QC and
     # the scan read it a column block at a time, converting each block.
-    lazy = isinstance(phenotype, (PhenotypeRowView, PhenotypeColumnView)) or (
+    on_device = _is_device_tensor(phenotype)
+    if on_device and phenotype.ndim != 2:
+        raise ValueError("phenotype must be 2-D (samples x traits)")
+    lazy = not on_device and (isinstance(phenotype, (PhenotypeRowView, PhenotypeColumnView)) or (
         not isinstance(phenotype, np.ndarray) and hasattr(phenotype, '__getitem__')
-        and hasattr(phenotype, 'dtype') and len(getattr(phenotype, 'shape', ())) == 2)
-    if not lazy:
+        and hasattr(phenotype, 'dtype') and len(getattr(phenotype, 'shape', ())) == 2))
+    if not lazy and not on_device:
         phenotype = ensure_2d(np.asarray(phenotype, dtype=dtype if phenotype_block_size is None else None),
                               "phenotype")
     covariates = None if covariates is None else ensure_2d(np.asarray(covariates, dtype=dtype), "covariates")
 
-    if qc_device is not None:
+    if qc_device is not None or on_device:
         # Column QC on the scan GPU (bounded blocks), not one CPU core.
         pheno_mask, phenotype_observed_counts, phenotype_missing_cells = _phenotype_qc(
-            phenotype, dtype=dtype, device=qc_device)
+            phenotype, dtype=dtype, device=phenotype.device if on_device else qc_device)
     elif phenotype_block_size is None and not lazy:
         pheno_mask, phenotype_observed_counts = _phenotype_column_mask(phenotype)
         phenotype_missing_cells=int(np.isnan(phenotype).sum())
@@ -283,7 +296,8 @@ def prepare_inputs_for_prep(
 
     if not pheno_mask.all():
         qc['phenotype_kept_column_indices']=np.flatnonzero(pheno_mask).tolist()
-        phenotype = (phenotype[:, pheno_mask] if phenotype_block_size is None and not lazy else
+        phenotype = (phenotype[:, np.flatnonzero(pheno_mask)] if on_device else
+                     phenotype[:, pheno_mask] if phenotype_block_size is None and not lazy else
                      PhenotypeColumnView(phenotype,np.flatnonzero(pheno_mask)))
     if phenotype.shape[1] == 0:
         raise ValueError("all phenotype columns were dropped due to zero variance")
@@ -421,8 +435,10 @@ def _residualize_on_device(phenotype, q_matrix, device, keep_on_device=False):
     # float64 whenever the covariates are float64 -- quietly, but everything
     # downstream has been built and tested against that, and narrowing it here
     # would be a behaviour change smuggled in as an optimisation.
-    out_dtype = (phenotype.dtype if q_matrix is None
-                 else np.result_type(phenotype.dtype, q_matrix.dtype))
+    on_device = _is_device_tensor(phenotype)
+    source_dtype = (np.dtype(str(phenotype.dtype).removeprefix('torch.')) if on_device else phenotype.dtype)
+    out_dtype = (source_dtype if q_matrix is None
+                 else np.result_type(source_dtype, q_matrix.dtype))
     torch_dtype = torch.float64 if out_dtype == np.float64 else torch.float32
     n_samples, n_traits = phenotype.shape
     basis = (None if q_matrix is None else
@@ -444,9 +460,13 @@ def _residualize_on_device(phenotype, q_matrix, device, keep_on_device=False):
         result = None if single_block else np.empty((n_samples, n_traits), dtype=out_dtype)
     for begin in range(0, n_traits, block):
         stop = min(begin + block, n_traits)
-        values = torch.as_tensor(
-            np.ascontiguousarray(phenotype[:, begin:stop]), device=device,
-            dtype=torch_dtype)
+        if on_device:
+            # A copy: the steps below are in place.
+            values = phenotype[:, begin:stop].to(device=device, dtype=torch_dtype, copy=True)
+        else:
+            values = torch.as_tensor(
+                np.ascontiguousarray(phenotype[:, begin:stop]), device=device,
+                dtype=torch_dtype)
         values -= values.mean(dim=0, keepdim=True)
         if basis is not None:
             values -= basis @ (basis.T @ values)
@@ -599,7 +619,11 @@ def residualize_and_standardize(
     elif covariates is not None and covariates.shape[1] > 0:
         q_matrix = _covariate_basis(covariates)
 
-    if _prevalidated_observed_counts is None:
+    on_device = _is_device_tensor(phenotype)
+    if _prevalidated_observed_counts is None and on_device:
+        import torch
+        phenotype_observed_counts = (~torch.isnan(phenotype)).sum(0).cpu().numpy().astype(np.int64)
+    elif _prevalidated_observed_counts is None:
         phenotype_observed_counts = np.sum(~np.isnan(phenotype), axis=0).astype(np.int64)
     else:
         # Internal reuse of QC for this unchanged input, including its retained
@@ -627,6 +651,8 @@ def residualize_and_standardize(
             # Out of memory, a driver problem, or no torch: the host path below
             # produces the same answer, so this is a slowdown and not a failure.
             pass
+    if on_device:
+        phenotype = phenotype.cpu().numpy()
 
     if phenotype.ndim != 2:
         raise ValueError("phenotype must be 2-D (samples x traits)")

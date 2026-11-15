@@ -8,6 +8,11 @@ from pathlib import Path
 import numpy as np
 import torch
 
+# Variant status of one with no genotype variation left but enough calls, under
+# the mixed model (null_model): reported as beta = z = 0, p = 1 (TorchGWAS2's),
+# not NaN, and still counted as invariant (status 2 elsewhere).
+FLAT_STATUS = 4
+
 
 def choose_device(device: str = "auto") -> torch.device:
     if device == "auto":

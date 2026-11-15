@@ -204,7 +204,7 @@ class _BlockStream:
             item = self._ready.get()
             if item is None:
                 return
-            block, length, pooled = item
+            block, length, pooled, owner = item
             if self._queue_state_lock is not None:
                 with self._queue_state_lock:
                     self._queue_state['queued_bytes'] -= length
@@ -242,6 +242,8 @@ class _BlockStream:
                     self._free.put(block)
                 else:
                     self._release_credit(length)
+                    if hasattr(owner, 'release'):  # a result-ring slot hold (result_leases)
+                        owner.release()
 
     def _advance_writeback(self) -> None:
         """Push completed ranges to storage instead of banking dirty pages.
@@ -288,7 +290,7 @@ class _BlockStream:
                 self._queue_state['staging_bytes'] -= self._filled
                 self._queue_state['queued_bytes'] += self._filled
                 self._queue_state['queued_blocks'] += 1
-        self._ready.put((self._staging, self._filled, True))
+        self._ready.put((self._staging, self._filled, True, None))
         started = time.perf_counter()
         self._staging = self._free.get()
         self.stats.stall_seconds += time.perf_counter() - started
@@ -328,7 +330,7 @@ class _BlockStream:
                     self._queue_state['accepted_bytes'] += total
                     self._queue_state['queued_bytes'] += total
                     self._queue_state['queued_blocks'] += 1
-            self._ready.put((payload, total, False))
+            self._ready.put((payload, total, False, owner))
             return
         offset = 0
         while offset < total:
@@ -346,6 +348,8 @@ class _BlockStream:
             offset += take
             if self._filled == self._block_bytes:
                 self._hand_off()
+        if hasattr(owner, 'release'):  # copied: the caller's slot is no longer read
+            owner.release()
 
     def _queue_snapshot_unlocked(self) -> dict:
         """Called while this stream's state lock is held."""
@@ -447,6 +451,16 @@ class BinarySumstatsWriter:
     Keep the default unless the output is only ever used to rank or threshold.
     """
 
+    store_log10_p: bool = True
+    """Write -log10 P beside the statistic. Without it (False) readers get None
+    and compute it from t and df (or, for the mixed model, as z's normal tail):
+    a third less output with beta, half without."""
+
+    result_leases: object = None
+    """result_leases.ResultLeases of the scan feeding this writer: an array in
+    one of its lent ring slots is queued as it is, under a hold on the slot,
+    instead of being copied out of the ring first. Others keep borrow_chunks."""
+
     extra_manifest: dict = field(default_factory=dict)
     store_variant_df: bool = False
     """Store the scan's one-column per-variant df sidecar (four bytes/variant)."""
@@ -472,7 +486,8 @@ class BinarySumstatsWriter:
         self._df = None
         self._logp = None
         self._progress_lock = threading.RLock() if self.on_write_progress is not None else None
-        self._progress_bytes = {'t_stat': 0, 'neg_log10_p': 0, **({'beta': 0} if self.store_beta else {}),
+        self._progress_bytes = {'t_stat': 0, **({'neg_log10_p': 0} if self.store_log10_p else {}),
+                                **({'beta': 0} if self.store_beta else {}),
                                 **({'df': 0} if self.store_variant_df else {})}
         self._progress_end = 0
         self._progress_error = None
@@ -507,7 +522,7 @@ class BinarySumstatsWriter:
                 self.inflight_bytes,
                 **self._progress_hook('t_stat'),
             )
-            self._logp = _BlockStream(
+            self._logp = None if not self.store_log10_p else _BlockStream(
                 self.directory / LOGP_NAME,
                 block_bytes,
                 self.queue_depth,
@@ -538,7 +553,8 @@ class BinarySumstatsWriter:
             if self._progress_error is not None:
                 raise RuntimeError('Dense write progress callback failed') from self._progress_error
             self._progress_bytes[field] = offset
-            matrix_fields = ('beta', 't_stat', 'neg_log10_p') if self.store_beta else ('t_stat', 'neg_log10_p')
+            matrix_fields = (('beta',) if self.store_beta else ()) + ('t_stat',) + (
+                ('neg_log10_p',) if self.store_log10_p else ())
             end = min(self._progress_bytes[name]//(4*self.n_traits) for name in matrix_fields)
             if end <= self._progress_end:
                 return
@@ -611,7 +627,7 @@ class BinarySumstatsWriter:
         elif variant_df is not None:
             raise ValueError('variant_df requires store_variant_df=True')
         started = time.perf_counter()
-        if neg_log10_p is None:
+        if neg_log10_p is None and self.store_log10_p:
             from .tails import upper_tail_log10_from_t
             pair_df = (np.asarray(variant_df, dtype=np.float64) if variant_df is not None else
                        np.asarray(self.df, dtype=np.float64)[None, :] if np.ndim(self.df) else float(self.df))
@@ -621,7 +637,7 @@ class BinarySumstatsWriter:
             self._open_streams(
                 min(MAX_AUTO_BLOCK_BYTES, max(MIN_AUTO_BLOCK_BYTES, payload))
             )
-        pairs = [(t_stat, self._tstat), (neg_log10_p, self._logp)]
+        pairs = [(t_stat, self._tstat)] + ([(neg_log10_p, self._logp)] if self._logp is not None else [])
         if self._beta is not None:
             pairs.insert(0, (beta, self._beta))
         if self._df is not None:
@@ -636,9 +652,16 @@ class BinarySumstatsWriter:
             # The scan contract hands over owned result arrays, so a block
             # that ascontiguousarray already had to copy, or that the caller
             # will not touch again, can go to the writer without a second
-            # copy through a staging buffer.
-            owner = block if self.borrow_chunks else None
-            stream.append(memoryview(block).cast("B"), owner=owner)
+            # copy through a staging buffer. A block in a lent result-ring
+            # slot goes the same way under a hold the writer thread releases.
+            hold = None if self.result_leases is None else self.result_leases.hold_for(block)
+            owner = hold if hold is not None else block if self.borrow_chunks else None
+            try:
+                stream.append(memoryview(block).cast("B"), owner=owner)
+            except BaseException:
+                if hold is not None:
+                    hold.release()
+                raise
         self._append_seconds += time.perf_counter() - started
         self._written = end
 
@@ -664,7 +687,7 @@ class BinarySumstatsWriter:
             raise ValueError(
                 f"sumstats covered {self._written} variants, expected {self.n_variants}"
             )
-        arrays = {"t_stat": TSTAT_NAME, "neg_log10_p": LOGP_NAME}
+        arrays = {"t_stat": TSTAT_NAME, **({"neg_log10_p": LOGP_NAME} if self.store_log10_p else {})}
         if self.store_beta:
             arrays = {"beta": BETA_NAME, **arrays}
         manifest = {
@@ -686,7 +709,9 @@ class BinarySumstatsWriter:
             "excluded_convention": (
                 "NaN marks a missing or invariant variant in every stored array"
             ),
-            "significance": ("neg_log10_p is -log10 of the exact two-sided Student-t tail at "
+            "significance": (("neg_log10_p is" if self.store_log10_p else
+                              "neg_log10_p is not stored; it is")
+                             + " -log10 of the exact two-sided Student-t tail at "
                              + ("the per-variant df in df.f32" if self.store_variant_df else
                                 "each pair's complete-case df (the per-trait df here, less missing calls)"
                                 if np.ndim(self.df) else "df")),
@@ -755,6 +780,8 @@ class BinarySumstatsWriter:
             self._df.abort()
         if self._logp is not None:
             self._logp.abort()
+        if self.result_leases is not None:
+            self.result_leases.abort()
 
     def __enter__(self):
         return self

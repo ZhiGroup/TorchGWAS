@@ -252,16 +252,17 @@ def _drop_subjects_by_group(phenotype, jagwas_groups):
     return (phenotype if marked is None else marked), dropped
 
 
-def _drop_subjects_missing_phenotypes(phenotype, covariates, genotype, sample_ids):
+def _drop_subjects_missing_phenotypes(phenotype, covariates, genotype, sample_ids, return_kept=False):
     """Remove every sample with a missing phenotype value from all inputs.
 
     missing_phenotype='drop_subject': the rest of the run then sees a complete
     panel on the kept samples, so its statistics, df and JAGWAS factor are
     exactly those of a run on inputs without these samples. Returns the inputs
-    and the number of samples dropped (0 leaves every input untouched).
+    and the number of samples dropped (0 leaves every input untouched), and
+    with return_kept the kept samples' positions (None when none was dropped).
     """
     if phenotype is None or not np.issubdtype(np.asarray(phenotype[:0]).dtype, np.floating):
-        return phenotype, covariates, genotype, sample_ids, 0
+        return (phenotype, covariates, genotype, sample_ids, 0) + ((None,) if return_kept else ())
     n = int(phenotype.shape[0])
     missing = np.zeros(n, dtype=bool)
     if phenotype.ndim == 1:
@@ -274,7 +275,7 @@ def _drop_subjects_missing_phenotypes(phenotype, covariates, genotype, sample_id
             missing |= np.isnan(np.asarray(phenotype[:, begin:begin + block])).any(axis=1)
     dropped = int(missing.sum())
     if not dropped:
-        return phenotype, covariates, genotype, sample_ids, 0
+        return (phenotype, covariates, genotype, sample_ids, 0) + ((None,) if return_kept else ())
     if dropped == n:
         raise ValueError("every sample has a missing phenotype value; missing_phenotype='drop_subject' "
                          "would leave none (use missing_phenotype='impute' to keep them)")
@@ -298,7 +299,7 @@ def _drop_subjects_missing_phenotypes(phenotype, covariates, genotype, sample_id
         phenotype = np.ascontiguousarray(phenotype[kept])
     if covariates is not None:
         covariates = np.ascontiguousarray(np.asarray(covariates)[kept])
-    return phenotype, covariates, genotype, sample_ids, dropped
+    return (phenotype, covariates, genotype, sample_ids, dropped) + ((kept,) if return_kept else ())
 
 
 def _resolve_linear_compute_dtype(genotype, compute_dtype: str) -> str:
@@ -587,6 +588,28 @@ def _trait_blocked_reduced_chunks(scan_once, reduction, n_traits, trait_block,
                None if p is None else p.numpy(), index.numpy(), *(value.numpy() for value in pair))
 
 
+# A dense store of the mixed model's statistic (null_model): t holds z.
+_MIXED_MODEL_MANIFEST = dict(statistic="mixed_model_z", significance=(
+    "neg_log10_p (stored or not) is -log10 of the two-sided standard normal tail of the mixed-model z"))
+_MIXED_MODEL_SAMPLES = dict(
+    drop_subject=("samples missing any phenotype were removed before the null model: every phenotype was fitted "
+                  "and tested on the same samples"),
+    exact=("each phenotype was fitted and tested on its own observed samples, by the exact mixed-model score "
+           "test z = g'Py / sqrt(g'Pg) with its own Sigma (GMMAT's; TorchGWAS2's z approximates g'Pg), "
+           "beta = g'Py / g'Pg"),
+    impute=("TorchGWAS2's convention: each phenotype fitted on its own observed samples, its pseudo-phenotype 0 "
+            "elsewhere and tested over every sample, c1 and c2 over every sample"))
+
+
+def _mixed_model_manifest(missing_phenotype):
+    """The run manifest's description of the mixed-model statistic under a missing-phenotype policy."""
+    manifest = dict(_MIXED_MODEL_MANIFEST, missing_phenotype=missing_phenotype,
+                    samples=_MIXED_MODEL_SAMPLES[missing_phenotype])
+    if missing_phenotype == "exact":
+        manifest['statistic'] = "mixed_model_score_z"
+    return manifest
+
+
 def _write_linear_binary_streaming(
     directory: str | Path,
     marker_names: list[str],
@@ -604,6 +627,8 @@ def _write_linear_binary_streaming(
     borrow_results: bool = False,
     store_variant_df: bool = False,
     on_write_progress=None,
+    result_leases=None,
+    store_log10_p: bool = True,
 ) -> tuple[int, dict]:
     """Stream beta/t_stat chunks into a binary sumstats directory.
 
@@ -635,16 +660,21 @@ def _write_linear_binary_streaming(
         borrow_chunks=not borrow_results,
         store_variant_df=store_variant_df,
         on_write_progress=on_write_progress,
+        # The scan's pinned result-ring slots, written as they are (result_leases).
+        result_leases=result_leases,
+        store_log10_p=store_log10_p,
     )
     try:
         for chunk in chunk_iterator:
-            # (start, end, beta, t, p, -log10 P[, df]): the scan computed
-            # -log10 P on the device (compute_log10_p).
-            start, end, beta_chunk, t_chunk, _p_chunk, logp_chunk = chunk[:6]
-            if store_variant_df and len(chunk)!=7:
+            # (start, end, beta, t, p[, -log10 P][, df]): the scan computed
+            # -log10 P on the device (compute_log10_p) when the store keeps it.
+            start, end, beta_chunk, t_chunk = chunk[:4]
+            logp_chunk = chunk[5] if store_log10_p else None
+            df_at = 6 if store_log10_p else 5
+            if store_variant_df and len(chunk) != df_at + 1:
                 raise ValueError('Per-variant df output requires scan df metadata')
             writer.write_chunk(start, end, beta_chunk, t_chunk, logp_chunk,
-                               variant_df=chunk[6] if store_variant_df else None)
+                               variant_df=chunk[df_at] if store_variant_df else None)
     except BaseException:
         writer.abort()
         raise
@@ -652,6 +682,8 @@ def _write_linear_binary_streaming(
         if hasattr(chunk_iterator,'close'):
             chunk_iterator.close()
     summary = writer.close()
+    if result_leases is not None:
+        summary.update(result_leases.summary())
     if write_variant_ids:
         started = time.perf_counter()
         written = _write_variant_ids(directory / "variant_ids.txt",
@@ -791,6 +823,10 @@ def run_linear_gwas(
     sumstats_fsync: bool = True,
     sumstats_variant_ids: bool = False,
     sumstats_fields: str = "beta+t",
+    # Dense binary output stores -log10 P beside t (default). False leaves it
+    # to readers (from t and df, or z's normal tail under null_model): a third
+    # less to write with beta, half without; the scan then skips forming it.
+    sumstats_log10_p: bool = True,
     autotune_profile: dict | str | Path | None = None,
     autotune_config: dict | str | Path | None = None,
     variant_devices=None,
@@ -826,6 +862,31 @@ def run_linear_gwas(
     # own observed samples, complete-case OLS at each pair's own df
     # (complete_case.py); not for JAGWAS, which needs one sample set.
     missing_phenotype: str = "drop_subject",
+    # Two-step mixed-model association (null_model.py; TorchGWAS2's method):
+    # null_model='mixed' first fits each phenotype's linear mixed null model
+    # (AI-REML, on the scan's GPU) with relatedness from `kinship` -- a
+    # three-column file (ID1, ID2, value) or a null_model.Kinship -- then
+    # scans the pseudo-phenotype c1 P y and reports z = t sqrt(c2)
+    # sqrt((n - 2) / df) with normal p-values. kinship_diagonal is added to
+    # every diagonal entry (TorchGWAS2's --kin-diag; 0 for a file of
+    # 2 x kinship that lists diagonals of 1). Without kinship the null model
+    # is OLS. missing_phenotype means what it does without the mixed model:
+    # 'drop_subject' removes the samples missing any phenotype before the
+    # null model (and builds the kinship over the rest); 'exact' fits and
+    # tests each phenotype on its own observed samples by the exact score
+    # test, z = g'Py / sqrt(g'Pg) and BETA = g'Py / g'Pg with that
+    # phenotype's own Sigma (GMMAT's; exact_score.py), where the other two
+    # take TorchGWAS2's z, which approximates g'Pg (not for JAGWAS);
+    # 'impute' is TorchGWAS2's convention, for parity with it:
+    # the pseudo-phenotype 0 where missing, scanned over every sample, c1 and
+    # c2 over every sample. JAGWAS groups under 'drop_subject' (which without
+    # the mixed model drop subjects group by group) lose every sample missing
+    # any trait of any group: the null model is fitted once, on one sample
+    # set. Full output, min-p, JAGWAS and reduce='significant'.
+    null_model: str | None = None,
+    kinship=None,
+    kinship_diagonal: float = 1.0,
+    kinship_delimiter: str | None = None,
 ) -> GWASResult:
     """Run associations, optionally saving bounded early productive measurements.
 
@@ -848,6 +909,13 @@ def run_linear_gwas(
     first size; default the largest candidate whose rings fit).
     """
     _api_entered=time.perf_counter()
+    if null_model is not None:
+        if null_model != 'mixed':
+            raise ValueError("null_model must be 'mixed' or None")
+        if _internal_reduction is not None:
+            raise ValueError("null_model='mixed' supports full output, reduce='significant', 'min-p' and 'jagwas'")
+    elif kinship is not None:
+        raise ValueError("kinship needs null_model='mixed'")
     if isinstance(reduce, str) and reduce.replace("_", "-").lower() == "min-p":
         reduce = "min-p"
         if autotune_profile is not None or initial_calibration is not None or pipeline_profile is not None:
@@ -1022,7 +1090,65 @@ def run_linear_gwas(
     dropped_by_group = None
     # What the scans do with a missing value: none remains after a drop.
     scan_missing = "exact" if missing_phenotype == "exact" else "impute"
-    if grouped_drop:
+    lmm = null_record = null_fit = None
+    if null_model is not None:
+        # Step 1, each phenotype's null model; missing_phenotype keeps its
+        # meaning. 'drop_subject' removes every sample missing any phenotype
+        # first, so all phenotypes are fitted and scanned on the same complete
+        # samples. 'exact' fits and scans each phenotype on its own observed
+        # samples: factors over them (fit_null_model(exact=True)), the
+        # pseudo-phenotype NaN elsewhere, complete-case statistics at each
+        # pair's own n and df. 'impute' is TorchGWAS2's convention: each fitted
+        # on its own samples, the pseudo-phenotype 0 elsewhere and scanned over
+        # every sample, factors over every sample.
+        if not isinstance(genotype, ChunkedGenotype):
+            raise ValueError("null_model='mixed' needs a streaming genotype source (a file path)")
+        # JAGWAS groups under 'drop_subject' lose the samples missing any trait
+        # of any group, not group by group: one null model and one panel serve
+        # every group. ('exact' with JAGWAS is refused above, as without the
+        # mixed model.)
+        grouped_drop = False
+        from .null_model import Kinship, fit_null_model
+        kept = None
+        if missing_phenotype == "drop_subject":
+            phenotype, covariates, genotype, sample_ids, dropped_subjects, kept = _drop_subjects_missing_phenotypes(
+                phenotype, covariates, genotype, sample_ids, return_kept=True)
+        kin = kinship
+        if kinship is not None and not isinstance(kinship, Kinship):
+            if sample_ids is None:
+                raise ValueError('a kinship file needs the genotype sample IDs')
+            kin = Kinship.from_file(kinship, np.asarray(sample_ids, dtype=object), diagonal=kinship_diagonal,
+                                    delimiter=kinship_delimiter)
+        elif kinship is not None and kept is not None:
+            kin = kinship.subset(kept)      # a Kinship over the samples before the drop
+        exact = missing_phenotype == "exact"
+        # The fit converts each phenotype block to float64 on the device, and
+        # returns the pseudo-phenotypes already in the scan's precision. A scan
+        # on that one device takes them as they are: phenotype QC and the
+        # scan's own covariate adjustment (a no-op on them, since P X = 0)
+        # read the device tensor. Any other route gets them as NumPy, as does
+        # 'exact' (a panel with missing values is adjusted on the host).
+        one_device_scan = (resolved_device.type == 'cuda' and output_dir is not None and trait_block is None
+                           and variant_devices is None and trait_devices is None and not autotune and autotuner is None
+                           and empirical is None and calibrator is None and productive is None
+                           # JAGWAS groups adjust each group's columns on the host (column_groups).
+                           and jagwas_groups is None and not exact)
+        null_fit = fit_null_model(phenotype[:, :] if _is_lazy_panel(phenotype) else phenotype,
+                                  None if covariates is None else np.asarray(covariates, dtype=np.float64), kin,
+                                  device=resolved_device if resolved_device.type == 'cuda' else 'cpu',
+                                  pseudo_dtype=np.float32 if _resolve_linear_compute_dtype(
+                                      genotype, compute_dtype) == 'float32' else np.float64,
+                                  keep_on_device=one_device_scan, exact=exact)
+        phenotype, lmm = null_fit.statistic()
+        if exact:
+            # Each phenotype's exact score test on its own samples (exact_score.py).
+            from .exact_score import ExactScoreModel
+            lmm.exact_score = ExactScoreModel(kin, null_fit.tau, null_fit.c1, null_fit.pseudo_sd)
+        null_record = null_fit.record()
+        null_record['pseudo_phenotype_on'] = 'device' if isinstance(phenotype, torch.Tensor) else 'host'
+        null_record['missing_phenotype'] = missing_phenotype
+        scan_missing = "exact" if exact else "impute"
+    elif grouped_drop:
         phenotype, dropped_by_group = _drop_subjects_by_group(phenotype, jagwas_groups)
         dropped_subjects = int(max(dropped_by_group.values(), default=0))
         if dropped_subjects:
@@ -1216,6 +1342,10 @@ def run_linear_gwas(
         raise ValueError(
             f"sumstats_fields must be 'beta+t' or 't', got {sumstats_fields!r}"
         )
+    if not isinstance(sumstats_log10_p, bool):
+        raise ValueError("sumstats_log10_p must be True or False")
+    if not sumstats_log10_p and sumstats_format != "binary":
+        raise ValueError("sumstats_log10_p=False applies only to sumstats_format='binary'")
     if sumstats_fields == "t" and sumstats_format != "binary":
         raise ValueError(
             "sumstats_fields='t' applies only to sumstats_format='binary'"
@@ -1246,6 +1376,10 @@ def run_linear_gwas(
         jagwas = (JagwasReduction(rcond=jagwas_rcond, min_residual=jagwas_min_residual)
                   if jagwas_groups is None else
                   JagwasGroups(jagwas_groups, rcond=jagwas_rcond, min_residual=jagwas_min_residual))
+        if null_model is not None:
+            # The mixed-model scores; R from the scanned panel, the null model's residuals.
+            from .null_model import MixedModelJagwas
+            jagwas = MixedModelJagwas(jagwas)
         reduction = jagwas
         reduce = None
     if reduce == "significant":
@@ -1258,7 +1392,12 @@ def run_linear_gwas(
                 "exists to avoid")
         if reduce_top_k is not None:
             raise ValueError("reduce_top_k does not apply to 'significant'")
-        significance = SignificantPairs(significance_threshold)
+        if null_model is not None:
+            # The mixed-model z is normal: one critical |z| for every df.
+            from .null_model import NormalSignificantPairs
+            significance = NormalSignificantPairs(significance_threshold)
+        else:
+            significance = SignificantPairs(significance_threshold)
         # Use the native pipeline. The optional device selector transfers only
         # passing pairs; the host fallback filters complete result chunks.
         # Two earlier designs are recorded here because each was wrong in its
@@ -1288,7 +1427,8 @@ def run_linear_gwas(
         # One row per variant: the trait with the smallest p, its beta, t, df
         # and exact -log10 P (min_p.py; ranked by the tail itself when
         # phenotypes are missing).
-        reduction = MinPReduction()
+        # The mixed-model z's tail is normal; its winners are the largest |z|.
+        reduction = MinPReduction(normal_tail=null_model is not None)
         reduce = None
     if _internal_reduction is not None:
         # INTERNAL ONLY, and deliberately awkward to reach.
@@ -1560,6 +1700,9 @@ def run_linear_gwas(
                        and _os_env.environ.get('TORCHGWAS_PHENOTYPE_QC', 'device') == 'device' else None),
         )
         _phase_prep_done = time.perf_counter()
+        if lmm is not None and qc.get('phenotype_kept_column_indices') is not None:
+            # QC dropped a (constant) pseudo-phenotype: its scales go with it.
+            lmm = lmm.select(np.asarray(qc['phenotype_kept_column_indices'], dtype=np.int64))
         if jagwas is not None:
             # Missing values are mean-imputed like full output's; JAGWAS then
             # takes the imputed panel's t with the common df (linear.py).
@@ -1567,7 +1710,9 @@ def run_linear_gwas(
                 raise ValueError('jagwas trait count exceeds the residual phenotype rank')
             # Blocked QC preserves source precision and lazy column subsets.
             # The joint preprocessing and factor must use the scan precision.
-            phenotype = np.asarray(phenotype, dtype=np.float32 if resolved_compute_dtype == 'float32' else np.float64)
+            phenotype = (phenotype.to(torch.float32 if resolved_compute_dtype == 'float32' else torch.float64)
+                         if isinstance(phenotype, torch.Tensor) else
+                         np.asarray(phenotype, dtype=np.float32 if resolved_compute_dtype == 'float32' else np.float64))
         if significance is not None and not qc['phenotype_missing_cells']:
             significance.prepare_integer_df(int(phenotype.shape[0]), int(phenotype.shape[1]))
         if autotuner is not None:
@@ -1660,7 +1805,10 @@ def run_linear_gwas(
                 if not kept:
                     raise ValueError(f"jagwas group {name} has no trait left after phenotype QC")
                 remapped.append((name, kept, cutoff))
-            jagwas = reduction = type(jagwas)(remapped)
+            from .null_model import MixedModelJagwas
+            wrapped = isinstance(jagwas, MixedModelJagwas)
+            groups = type(jagwas.inner if wrapped else jagwas)(remapped)
+            jagwas = reduction = MixedModelJagwas(groups) if wrapped else groups
         genotype_shape = list(genotype.shape)
         # A ranged scan reports on its range, not on the file. The variant count
         # and the marker names both have to be narrowed here, or the sumstats
@@ -1882,10 +2030,11 @@ def run_linear_gwas(
                 tile_phenotype=np.asarray(phenotype[:,first:first+width],
                                          dtype=np.float32 if resolved_compute_dtype=='float32' else np.float64)
                 iterator,_=linear_scan_streaming_chunks(source,tile_phenotype,covariates,
+                    lmm=None if lmm is None else lmm.select(slice(first,first+width)),
                     missing_phenotype=scan_missing,
                     chunk_size=chunk_size,device=str(tile_device),compute_dtype=resolved_compute_dtype,
                     reader_workers=workers,prefetch_chunks=prefetch_chunks,compute_p_values=False,
-                    compute_log10_p=True,log10_p_dtype='float32',
+                    compute_log10_p=sumstats_log10_p,log10_p_dtype='float32',
                     variant_range=variant_range if _variant_span is None else _variant_span,borrow_results=True,
                     # Missing phenotypes: the writers keep each trait's df and
                     # read -log10 P at 5, so the pairs' df is not staged (16.6
@@ -1940,11 +2089,12 @@ def run_linear_gwas(
                 n_samples=genotype_shape[0],df=genotype_shape[0]-rank-2,
                 reader_workers=int(reader_workers),block_bytes=sumstats_block_bytes,
                 queue_depth=sumstats_queue_depth or DEFAULT_SUMSTATS_QUEUE_DEPTH,fsync=sumstats_fsync,
-                store_beta=sumstats_fields!='t',before_publish=finalize_tiles,
+                store_beta=sumstats_fields!='t',store_log10_p=sumstats_log10_p,before_publish=finalize_tiles,
                 on_write_progress=output_progress,
                 on_writer_open=None if productive is None else productive.register_writer,
                 trait_df=partition_trait_df,
-                extra_manifest=None if variant_source is None else dict(variant_source=variant_source))
+                extra_manifest={**({} if variant_source is None else dict(variant_source=variant_source)),
+                                **({} if null_model is None else _mixed_model_manifest(missing_phenotype))} or None)
             if full_variant_output:
                 from .sumstats_sharded import write_variant_sharded_sumstats
                 def scan_shard(first,last,shard_device,workers):
@@ -1979,12 +2129,21 @@ def run_linear_gwas(
             # pair's own df, which a missing phenotype or call lowers below
             # the residual df the writer would otherwise assume.
             dense_log10_p = (sumstats_format == 'binary' and reduction is None
-                             and significance is None)
+                             and significance is None and (sumstats_log10_p or p_value_threshold is not None))
             # min-p stages its kept pairs' exact -log10 P and df. Trait
             # blocks merge by that -log10 P, so they carry it in float64
             # (MinPReduction.merge).
             reduced_log10_p = getattr(reduction, 'stages_log10_p', False)
             log10_p_dtype = 'float64' if reduced_log10_p and trait_block is not None else 'float32'
+
+            # The dense writer writes from the scan's pinned result ring: no copy
+            # out of it, and storage's back-pressure reaches the scan as waits
+            # for a free slot (result_leases).
+            dense_leases = None
+            if (sumstats_format == 'binary' and significance is None and jagwas is None and reduction is None
+                    and p_value_threshold is None and trait_block is None):
+                from .result_leases import ResultLeases
+                dense_leases = ResultLeases()
 
             def _scan(trait_slice=None, device=None, *, source=None, workers=None,
                       observed_counts=None, basis=..., shared_loader=None):
@@ -1995,7 +2154,7 @@ def run_linear_gwas(
                     panel = _LazyColumns(phenotype, trait_slice, scan_dtype)
                 else:
                     panel = phenotype if trait_slice is None else phenotype[:, trait_slice]
-                    if significance is not None:
+                    if significance is not None and not isinstance(panel, torch.Tensor):
                         # QC can preserve a mmap or lazy column subset. Convert
                         # only this tile to the actual compute precision.
                         panel = np.asarray(panel, dtype=scan_dtype)
@@ -2003,6 +2162,7 @@ def run_linear_gwas(
                     genotype if source is None else source,
                     panel,
                     covariates,
+                    lmm=None if lmm is None else lmm.select(trait_slice),
                     missing_phenotype=scan_missing,
                     chunk_size=chunk_size,
                     device=str(device or resolved_device),
@@ -2051,6 +2211,7 @@ def run_linear_gwas(
                     return_beta=(sumstats_fields!='t' or reduction is not None or p_value_threshold is not None),
                     _shared_loader=shared_loader,
                     _significance_backend=significance_backend,
+                    _result_leases=dense_leases if trait_slice is None else None,
                 )
 
             blocked_significance = False
@@ -2082,6 +2243,7 @@ def run_linear_gwas(
                                         transform_borrows=True)
                 chunk_iterator, q_matrix = linear_scan_multigpu(
                     genotype, phenotype, covariates, devices=variant_devices,
+                    lmm=lmm,
                     missing_phenotype=scan_missing,
                     chunk_size=int(effective_chunk_size), compute_dtype=resolved_compute_dtype,
                     reader_workers=int(reader_workers), prefetch_chunks=prefetch_chunks,
@@ -2279,7 +2441,8 @@ def run_linear_gwas(
                     live_progress=indexed_live_progress,
                     # Large parts unless the JIT path observes each chunk's write.
                     coalesce_bytes=None if indexed_observed else COALESCE_BYTES,
-                    variant_source=variant_source, embed_variant_ids=embed_variant_ids)
+                    variant_source=variant_source, embed_variant_ids=embed_variant_ids,
+                    normal_tail=null_model is not None)
             else:
                 n_rows, sumstats_summary = _write_linear_binary_streaming(
                     out / "sumstats",
@@ -2295,10 +2458,14 @@ def run_linear_gwas(
                     write_variant_ids=embed_variant_ids,
                     store_beta=sumstats_fields != "t",
                     extra_manifest={"genotype_format": genotype_meta.get("genotype_format"),
-                                    **({} if variant_source is None else dict(variant_source=variant_source))},
+                                    **({} if variant_source is None else dict(variant_source=variant_source)),
+                                    # t holds the mixed-model z, and -log10 P is its normal tail.
+                                    **({} if null_model is None else _mixed_model_manifest(missing_phenotype))},
                     borrow_results=borrow_results,
                     store_variant_df=full_binary_df and bool(np.all(trait_df == residual_df)),
                     on_write_progress=output_progress,
+                    result_leases=dense_leases,
+                    store_log10_p=sumstats_log10_p,
                 )
             sumstats_summary.update(streaming_timing(
                 _phase_prep_done, write_started, time.perf_counter()))
@@ -2333,6 +2500,7 @@ def run_linear_gwas(
                 genotype,
                 phenotype,
                 covariates,
+                lmm=lmm,
                 missing_phenotype=scan_missing,
                 chunk_size=chunk_size,
                 device=str(resolved_device),
@@ -2474,6 +2642,7 @@ def run_linear_gwas(
         # Samples left out of every trait for a missing or outlier-masked value
         # (for JAGWAS groups, the most any one group lost).
         "dropped_subjects": dropped_subjects,
+        "null_model": null_record,
         "dropped_subjects_by_group": dropped_by_group,
         # Recorded because it changes how many passes the run made over the
         # genotypes, which is the first thing to check against a wall time.
@@ -2585,6 +2754,9 @@ def run_linear_gwas(
                 run_metadata["sumstats_write"] = sumstats_summary
         write_json(run_metadata, out / "run.json")
         write_json(qc, out / "qc.json")
+        if null_fit is not None:
+            # Every input column was fitted, before phenotype QC.
+            null_fit.write_table(out / "null_model.tsv", trait_columns)
     if calibrator is not None:
         # No record is published if the association writer or required run/QC
         # sidecars fail. Cache I/O failure is reported without losing results.

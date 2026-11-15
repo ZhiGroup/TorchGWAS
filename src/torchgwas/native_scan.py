@@ -76,15 +76,26 @@ def dosage_cuda_iterator(source, phenotype, q_matrix, chunk_size, device,
                          reduction=None, reader_worker_limit=None,
                          borrow_results=False, return_df=False, significance=None, significance_n_traits=None,
                          chunk_size_selector=None, chunk_observer=None, return_beta=True,
-                         shared_loader=None, log10_p=None, complete_case=None):
+                         shared_loader=None, log10_p=None, complete_case=None, lmm=None, result_leases=None):
     """shared_loader: a SharedDecodeHub subscriber used instead of this scan's
     own PinnedDosageLoader, so several tile scans share one decode pass.
 
+    lmm (null_model.MixedModelStatistic for these traits): t becomes the
+    mixed-model z and beta g'e/g'g on the device, before any selection (whose
+    critical value is then normal); -log10 P takes the normal tail, and a
+    variant with no variation left reports beta = z = 0, p = 1
+    (linear._mixed_model_statistic).
+
     complete_case (complete_case.CompleteCasePlan, missing phenotypes): traits
     with missing values get complete-case OLS on the device; unreduced chunks
-    stage the (chunk, K) pair df, which is their df."""
-    from .linear import (_device_log10_p, _dosage_statistics, _log10_p_dtype, _two_sided_t_pvalue,
-                         _unpack_pgen_2bit_float)
+    stage the (chunk, K) pair df, which is their df.
+
+    result_leases (result_leases.ResultLeases): chunks are views into the
+    pinned result slots, and a slot is refilled only once its consumer's writer
+    threads have released it (storage's back-pressure on the scan)."""
+    from .linear import (_complete_case_pair_df, _device_log10_p, _dosage_statistics, _invalid_rows,
+                         _invariant_count, _joint_mixed_model, _lmm_rescales, _log10_p_dtype, _mixed_model_scales,
+                         _mixed_model_statistic, _two_sided_t_pvalue, _unpack_pgen_2bit_float)
     logp_dtype = _log10_p_dtype(log10_p)
 
     if type(return_beta) is not bool or (not return_beta and reduction is not None):
@@ -117,7 +128,10 @@ def dosage_cuda_iterator(source, phenotype, q_matrix, chunk_size, device,
         native_prepare, native_finish = fused.prepare, fused.finish
     # min-p on a complete panel ranks by |t| inside the Triton finish, so the
     # chunk's (variants x traits) beta and t are never written.
+    # Not under the mixed model: its winners are the largest |z| = |t| sqrt(c2) ...,
+    # and c2 differs between traits, so |t| would rank them wrongly.
     fused_min_p = (getattr(fused, 'finish_min_p', None) if log10_p is not None and complete_case is None
+                   and lmm is None
                    and getattr(reduction, 'mode', None) == 'min-p' and hasattr(reduction, 'from_winners')
                    and reduction.resolved_width(phenotype.shape[1]) == 1
                    else None)
@@ -152,6 +166,9 @@ def dosage_cuda_iterator(source, phenotype, q_matrix, chunk_size, device,
         critical=device_significance_critical(significance,n,significance_n_traits or traits,device)
         timings['result_selection']='device_significant'
         timings['result_payload_bytes']=0
+    lmm_scale, lmm_beta = _mixed_model_scales(lmm, traits, device)
+    if lmm_scale is not None:
+        timings['mixed_model_statistic'] = 'device'
     depth = max(2, int(prefetch_chunks or 3))
     reader_workers = resolve_reader_workers(source, reader_workers, reader_worker_limit)
     intercept = torch.full((n, 1), 1 / math.sqrt(n), device=device)
@@ -333,6 +350,8 @@ def dosage_cuda_iterator(source, phenotype, q_matrix, chunk_size, device,
             result_blocks[slot] = torch.empty(result_layout(size)[1], dtype=torch.uint8, pin_memory=True)
             result_rows[slot] = size
             result_views[slot].clear()
+            if result_leases is not None:
+                result_leases.lend(slot, result_blocks[slot])
         views = result_views[slot].get(rows)
         if views is None:
             views = result_views[slot][rows] = carve(result_blocks[slot], rows)
@@ -492,7 +511,7 @@ def dosage_cuda_iterator(source, phenotype, q_matrix, chunk_size, device,
             if malformed.size:
                 raise ValueError(f"invalid native ALT1 dosage at variant {start+int(malformed[0])}")
             source._last_scan_exclusion_counts['missing'] += int((status_host == 1).sum())
-            source._last_scan_exclusion_counts['invariant'] += int((status_host == 2).sum())
+            source._last_scan_exclusion_counts['invariant'] += _invariant_count(status_host)
             timings['result_payload_bytes'] += status_host.nbytes
             # Gather before yielding: the stream context must not stay active
             # while the consumer runs.
@@ -528,7 +547,7 @@ def dosage_cuda_iterator(source, phenotype, q_matrix, chunk_size, device,
         # The loop yields this slot before reusing it. Borrowed views are valid
         # until the caller requests another chunk; owned results may be kept.
         views = result_views[slot][count]  # carved for `count` rows (result_slot)
-        if borrow_results:
+        if borrow_results or result_leases is not None:
             staged = [None if value is None else value[:count].numpy() for value in views]
         else:
             staged = [None if value is None else value[:count].numpy().copy() for value in views]
@@ -547,7 +566,7 @@ def dosage_cuda_iterator(source, phenotype, q_matrix, chunk_size, device,
         malformed = np.flatnonzero(status == 3)
         if malformed.size:
             raise ValueError(f"invalid native ALT1 dosage at variant {start + int(malformed[0])}")
-        invalid = status != 0
+        invalid = _invalid_rows(status)
         if beta is not None:beta[invalid] = np.nan
         t[invalid] = np.nan
         if logp is not None:logp[invalid] = np.nan
@@ -568,7 +587,7 @@ def dosage_cuda_iterator(source, phenotype, q_matrix, chunk_size, device,
                    else (start, end, beta, t, p, trait_index, *((logp, pair_df) if logp is not None else ())))
         if return_df:
             emitted = (*emitted, variant_df[:, None] if pair_df is None or reduction is not None else pair_df)
-        return emitted, int((status == 1).sum()), int((status == 2).sum()), gpu_times
+        return emitted, int((status == 1).sum()), _invariant_count(status), gpu_times
 
     def resolve(future):
         started = time.perf_counter() if profiling else 0
@@ -678,6 +697,8 @@ def dosage_cuda_iterator(source, phenotype, q_matrix, chunk_size, device,
                     graph_inputs[lane][:end - start].copy_(device_buffers[slot][:end - start])
                     compute_graph.replay()
                     compute_done[slot].record(compute_stream)
+                    if result_leases is not None:
+                        result_leases.wait_free(slot)   # its previous chunk is on disk
                     result_slot(slot, end - start)  # sizes the block, carves the arrays finish reads
                     block = result_blocks[slot]
                     with torch.cuda.stream(result_stream):
@@ -752,6 +773,13 @@ def dosage_cuda_iterator(source, phenotype, q_matrix, chunk_size, device,
                     getattr(source, "validate_native_range", False),
                     covariate_rank=rank, complete_case=complete_case)
                 pair_df = extra[0] if extra else None
+            if lmm_scale is not None:
+                # The mixed-model z, so any selection compares it with the normal
+                # critical value: z = t sqrt(c2) sqrt((n - 2) / df), n - 2 = df + rank.
+                status = _mixed_model_statistic(t, beta, status, variant_df - df_offset - 2, variant_df,
+                                                lmm_scale, lmm_beta,
+                                                rescale=_lmm_rescales(lmm, reduction),
+                                                pair_df=_complete_case_pair_df(complete_case, pair_df))
             if significance is not None:
                 # Release the input lease after its own H2D event, independently
                 # of how long selection and the downstream writer take.
@@ -777,16 +805,20 @@ def dosage_cuda_iterator(source, phenotype, q_matrix, chunk_size, device,
                     staged_values = reduction.reduce(
                         beta, t, status, variant_df, reduction_width,
                         **({} if log10_p is None else dict(log10_p=(pair_df, logp_dtype))),
-                        **_joint_pair_df(reduction, pair_df))
+                        **_joint_pair_df(reduction, pair_df),
+                        **_joint_mixed_model(reduction, lmm_scale, variant_df - df_offset - 2))
                 del beta, t, pair_df
             else:
                 staged_values = (beta if return_beta else None, t, status, variant_df)
                 if log10_p is not None:
-                    staged_values += (_device_log10_p(t, variant_df if pair_df is None else pair_df, logp_dtype),)
+                    staged_values += (_device_log10_p(t, variant_df if pair_df is None else pair_df, logp_dtype,
+                                                      normal=lmm_scale is not None),)
                 if stage_pair_df:
                     staged_values += (pair_df,)
             timings['result_payload_bytes'] += sum(value.numel()*value.element_size() for value in staged_values if value is not None)
             compute_done[slot].record(compute_stream)
+            if result_leases is not None:
+                result_leases.wait_free(slot)   # its previous chunk is on disk
             with torch.cuda.stream(result_stream):
                 result_stream.wait_event(compute_done[slot])
                 if profiling or (delivery is not None and delivery.record_cuda):

@@ -21,7 +21,7 @@ from .sumstats import BinarySumstatsWriter,FORMAT_VERSION,MANIFEST_NAME,read_man
 def write_variant_sharded_sumstats(directory, *, n_variants, trait_names, n_samples,
         df, chunk_size, devices, reader_workers, scan_factory, block_bytes=None,
         queue_depth=3, fsync=True, store_beta=True, before_publish=None, on_write_progress=None, on_writer_open=None,
-        trait_df=None, extra_manifest=None):
+        trait_df=None, extra_manifest=None, store_log10_p=True):
     """scan_factory(start,end,device,workers) must yield shard-local row indices.
 
     trait_df: per-trait df for a panel with missing phenotypes, the
@@ -68,7 +68,7 @@ def write_variant_sharded_sumstats(directory, *, n_variants, trait_names, n_samp
             writer=BinarySumstatsWriter(directory/relative,end-start,list(trait_names),n_samples,
                 df if trait_df is None else trait_df,
                 block_bytes=block_bytes,queue_depth=queue_depth,fsync=fsync,borrow_chunks=False,
-                store_beta=store_beta,store_variant_df=trait_df is None,
+                store_beta=store_beta,store_log10_p=store_log10_p,store_variant_df=trait_df is None,
                 on_write_progress=(None if on_write_progress is None else
                     lambda event: on_write_progress(replace(event,start=start+event.start,end=start+event.end,
                         variant_df_complete_to=(None if event.variant_df_complete_to is None else start+event.variant_df_complete_to),
@@ -81,10 +81,10 @@ def write_variant_sharded_sumstats(directory, *, n_variants, trait_names, n_samp
                 # (six long) the writer computes it. With per-trait df
                 # (missing phenotypes) no df is read: (start, end, beta, t,
                 # p, -log10 P), the pairs' df staying on the device.
-                if len(chunk) not in (6,7):raise ValueError('Full variant shards require scan df metadata')
+                if len(chunk) not in (5,6,7):raise ValueError('Full variant shards require scan df metadata')
                 first,last,beta,t_stat=chunk[:4]
                 if trait_df is not None:
-                    variant_df,logp=None,chunk[5]
+                    variant_df,logp=None,(chunk[5] if len(chunk)>5 else None)   # None: -log10 P not stored
                 else:
                     variant_df=chunk[-1];logp=chunk[5] if len(chunk)==7 else None
                 writer.write_chunk(first,last,beta,t_stat,logp,variant_df=variant_df if trait_df is None else None)
@@ -113,7 +113,7 @@ def write_variant_sharded_sumstats(directory, *, n_variants, trait_names, n_samp
     if before_publish is not None:before_publish()
     manifest=dict(format='torchgwas-binary-sumstats',version=2,layout='variant_shards',
         shape=[n_variants,len(trait_names)],dtype='float32',byte_order='little',
-        arrays=['beta','t_stat','neg_log10_p'] if store_beta else ['t_stat','neg_log10_p'],traits=list(trait_names),
+        arrays=(['beta'] if store_beta else [])+['t_stat']+(['neg_log10_p'] if store_log10_p else []),traits=list(trait_names),
         n_samples=int(n_samples),shards=completed,
         **(dict(df=dict(layout='per_shard',axis='variant'),
                 p_value='not stored; two-sided Student t using the matching variant df sidecar')
