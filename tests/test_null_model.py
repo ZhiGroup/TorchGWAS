@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 import torch
 
-from torchgwas.null_model import Kinship, design_matrix, fit_null_model
+from torchgwas.null_model import Kinship, _identified_columns, _kept_inverse, design_matrix, fit_null_model
 
 DEVICES = ['cpu'] + (['cuda:0'] if torch.cuda.is_available() else [])
 
@@ -221,6 +221,115 @@ def test_kinship_triplets_follow_the_torchgwas2_convention():
     assert list(zip(kin.rows, kin.cols, kin.values)) == [(0, 1, 0.25), (2, 3, 0.125)]
     sizes = sorted((size, index.shape[0]) for size, index, _ in kin.families())
     assert sizes == [(2, 2)]
+
+
+def _unidentify(covariates, y, seed=7):
+    """Three more covariates that some phenotypes' observed samples cannot identify, as a voxel panel's masks
+    make them: a copy of the binary covariate that differs from it only on rows phenotype 1 misses (equal to
+    it on phenotype 1's samples), an indicator of rows phenotype 2 misses (zero on its samples) and a column
+    of ones but for rows phenotype 3 misses (the intercept on its samples). Every covariate is identified
+    over all samples. Returns the covariates, y with those rows missing, and per phenotype the covariate
+    columns its fit keeps (the later of a dependent pair goes, as in design_matrix)."""
+    n = y.shape[0]
+    order = np.random.default_rng(seed + 1).permutation(n)
+    a, b, c = order[:9], order[9:16], order[16:22]
+    copy = covariates[:, 1].copy()
+    copy[a] = 1 - copy[a]
+    rare = np.zeros(n)
+    rare[b] = 1.0
+    almost = np.ones(n)
+    almost[c] = 0.0
+    full = np.column_stack([covariates, copy, rare, almost])
+    y = y.copy()
+    y[a, 1] = np.nan
+    y[b, 2] = np.nan
+    y[c, 3] = np.nan
+    keep = {t: list(range(full.shape[1])) for t in range(y.shape[1])}
+    keep[1], keep[2], keep[3] = [0, 1, 3, 4], [0, 1, 2, 4], [0, 1, 2, 3]
+    assert design_matrix(full, n)[0].shape[1] == full.shape[1] + 1
+    return full, y, keep
+
+
+def test_the_identified_columns_drop_a_copy_a_constant_and_an_intercept_multiple():
+    rng = np.random.default_rng(3)
+    x = np.column_stack([np.ones(50), rng.normal(size=50), rng.integers(0, 2, 50)]).astype(np.float64)
+    cases = {'full': x, 'copy': np.column_stack([x, x[:, 2]]), 'zero': np.column_stack([x, np.zeros(50)]),
+             'intercept': np.column_stack([x, 3 * np.ones(50)]),
+             'copy first': np.column_stack([x[:, :1], x[:, 2], x[:, 1:]])}
+    want = {'full': [1, 1, 1], 'copy': [1, 1, 1, 0], 'zero': [1, 1, 1, 0], 'intercept': [1, 1, 1, 0],
+            'copy first': [1, 1, 1, 0]}
+    p = 4
+    stacked = torch.zeros(len(cases), p, p, dtype=torch.float64)
+    for i, v in enumerate(cases.values()):
+        g = v.T @ v
+        stacked[i, :g.shape[0], :g.shape[0]] = torch.as_tensor(g)
+        stacked[i, g.shape[0]:, g.shape[0]:] = torch.eye(p - g.shape[0], dtype=torch.float64)  # pad: identified
+    keep = _identified_columns(stacked).numpy()
+    for i, name in enumerate(cases):
+        assert keep[i, :len(want[name])].tolist() == [bool(k) for k in want[name]], name
+    # The kept inverse is the reduced matrix's inverse, zero in the dropped row and column.
+    g = torch.as_tensor(cases['copy'].T @ cases['copy'])[None]
+    inv = _kept_inverse(g, _identified_columns(g))[0].numpy()
+    np.testing.assert_allclose(inv[:3, :3], np.linalg.inv(x.T @ x), rtol=1e-12)
+    assert np.all(inv[3] == 0) and np.all(inv[:, 3] == 0)
+
+
+@pytest.mark.parametrize('exact', [False, True])
+@pytest.mark.parametrize('device', DEVICES)
+def test_a_covariate_the_observed_samples_cannot_identify_is_left_out(device, exact):
+    ids, kinship, dense, covariates, y = _panel()
+    full, y, keep = _unidentify(covariates, y)
+    p = full.shape[1] + 1
+    fit = fit_null_model(y, full, kinship, device=device, exact=exact)     # no singular solve raises
+    assert fit.covariate_rank.tolist() == [p - (len(keep[t]) < full.shape[1]) for t in range(y.shape[1])]
+    assert fit.record()['rank_deficient'] == 3
+    for t in range(y.shape[1]):
+        # The dense reference without the column the phenotype cannot identify.
+        want = _reference(y[:, [t]], full[:, keep[t]], dense, exact=exact)
+        np.testing.assert_allclose(fit.tau[t], want['tau'][0], rtol=1e-8, atol=1e-10)
+        np.testing.assert_allclose(fit.c1[t], want['c1'][0], rtol=1e-8)
+        np.testing.assert_allclose(fit.c2[t], want['c2'][0], rtol=1e-8)
+        np.testing.assert_allclose(fit.pseudo_phenotype[:, t], want['pseudo'][:, 0], rtol=1e-7, atol=1e-10)
+        # Its fixed effects: the reduced fit's, and zero for the left-out column.
+        reduced = fit_null_model(y[:, [t]], full[:, keep[t]], kinship, device=device, exact=exact)
+        alpha = np.zeros(p)
+        alpha[[0] + [c + 1 for c in keep[t]]] = reduced.alpha[0]
+        np.testing.assert_allclose(fit.alpha[t], alpha, rtol=1e-8, atol=1e-10)
+
+
+@pytest.mark.parametrize('device', DEVICES)
+def test_without_kinship_an_unidentified_covariate_leaves_the_true_rank(device):
+    ids, _, _, covariates, y = _panel(seed=3)
+    full, y, keep = _unidentify(covariates, y, seed=3)
+    n = len(ids)
+    for exact in (False, True):
+        fit = fit_null_model(y, full, None, device=device, exact=exact)
+        for t in range(y.shape[1]):
+            obs = ~np.isnan(y[:, t])
+            x = np.column_stack([np.ones(n), full[:, keep[t]]])[obs]
+            residual = y[obs, t] - x @ np.linalg.lstsq(x, y[obs, t], rcond=None)[0]
+            size = obs.sum() if exact else n
+            # e = N (y - X b) / (n - rank): the df of the covariates S identifies
+            np.testing.assert_allclose(fit.pseudo_phenotype[obs, t], size * residual / (obs.sum() - x.shape[1]),
+                                       rtol=1e-9, atol=1e-12)
+        assert fit.record()['rank_deficient'] == 3
+
+
+@pytest.mark.parametrize('device', DEVICES)
+def test_full_rank_phenotypes_are_unchanged_beside_rank_deficient_ones(device):
+    ids, kinship, dense, covariates, y = _panel()
+    full, y, keep = _unidentify(covariates, y)
+    ok = [t for t in range(y.shape[1]) if len(keep[t]) == full.shape[1]]
+    together = fit_null_model(y, full, kinship, device=device, trait_batch=y.shape[1])
+    alone = fit_null_model(y[:, ok], full, kinship, device=device, trait_batch=len(ok))
+    assert alone.record()['rank_deficient'] == 0 and (alone.covariate_rank == full.shape[1] + 1).all()
+    for key in ('tau', 'c1', 'c2', 'alpha', 'pseudo_phenotype'):
+        np.testing.assert_allclose(np.take(getattr(together, key), ok, axis=1 if key == 'pseudo_phenotype' else 0),
+                                   getattr(alone, key), rtol=1e-12, atol=1e-14)
+    # The standard panel is full rank throughout, so its fits take the unchanged solves.
+    _, kin0, _, cov0, y0 = _panel()
+    plain = fit_null_model(y0, cov0, kin0, device=device)
+    assert plain.record()['rank_deficient'] == 0 and (plain.covariate_rank == cov0.shape[1] + 1).all()
 
 
 def test_binary_phenotypes_are_refused():

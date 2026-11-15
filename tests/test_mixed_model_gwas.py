@@ -25,7 +25,7 @@ from torchgwas.null_model import design_matrix
 from torchgwas.sumstats import open_binary_sumstats
 from torchgwas.tails import upper_tail_log10_from_z
 from test_min_p import _read
-from test_null_model import _panel, _reference
+from test_null_model import _panel, _reference, _unidentify
 from test_pgen_native_reader import write_pgen
 
 CUDA = torch.cuda.device_count()
@@ -324,6 +324,27 @@ def test_exact_is_the_exact_score_test_on_each_phenotypes_own_samples(tmp_path, 
     assert manifest.get('missing_phenotype') == 'exact' and manifest.get('statistic') == 'mixed_model_score_z'
     run = json.loads((tmp_path / 'out' / 'run.json').read_text())
     assert run['null_model']['factor_samples'] == 'own'
+
+
+@pytest.mark.parametrize('device', DEVICES)
+def test_covariates_some_phenotypes_cannot_identify(tmp_path, monkeypatch, device):
+    """A voxel panel's masks can leave a phenotype's samples unable to tell covariates apart (equal there, or
+    constant there). The run goes through instead of stopping on a singular solve; under 'exact' each such
+    phenotype's score test is the one without the covariates it cannot identify, and 'impute' runs too."""
+    monkeypatch.setenv('TORCHGWAS_PGEN_BACKEND', 'native')
+    path, kin_file, dense, covariates, y, calls = _dataset(tmp_path, monomorphic=device != 'cpu')
+    full, y, keep = _unidentify(covariates, y, seed=11)
+    extra = dict(kinship=kin_file, kinship_diagonal=0.0)
+    run_linear_gwas(path, y, full, output_dir=tmp_path / 'out', **_options(device, missing_phenotype='exact', **extra))
+    got_beta, got_z, _, _ = open_binary_sumstats(tmp_path / 'out' / 'sumstats')
+    for t in range(y.shape[1]):
+        beta, z, _ = _expected_exact(dense, full[:, keep[t]], y[:, [t]], calls)
+        np.testing.assert_allclose(np.asarray(got_z)[:, t], z[:, 0], rtol=2e-4, atol=2e-4)
+        np.testing.assert_allclose(np.asarray(got_beta)[:, t], beta[:, 0], rtol=2e-4, atol=2e-5)
+    assert json.loads((tmp_path / 'out' / 'run.json').read_text())['null_model']['rank_deficient'] == 3
+    run_linear_gwas(path, y, full, output_dir=tmp_path / 'impute', **_options(device, **extra))
+    _, z_impute, _, _ = open_binary_sumstats(tmp_path / 'impute' / 'sumstats')
+    assert np.isfinite(np.asarray(z_impute)).all()
 
 
 @pytest.mark.parametrize('fmt', ['pgen', 'bed'])

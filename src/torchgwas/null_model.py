@@ -278,6 +278,7 @@ class NullModel:
     seconds: float = 0.0
     details: dict = field(default_factory=dict)
     pseudo_sd: np.ndarray | None = None  # K, the float64 column SD, taken before any float32 conversion
+    covariate_rank: np.ndarray | None = None  # K, the columns of [1, covariates] the phenotype's samples identify
 
     def statistic(self):
         """The pseudo-phenotype as float32 for the scan, and its MixedModelStatistic."""
@@ -301,6 +302,10 @@ class NullModel:
                     factor_samples=self.details.get('samples'),
                     converged=int(self.converged.sum()), traits=int(self.c2.size),
                     max_iterations=int(self.iterations.max(initial=0)),
+                    # phenotypes whose observed samples leave [1, covariates] rank-deficient, fitted
+                    # without the covariates they cannot identify (_identified_columns)
+                    rank_deficient=None if self.covariate_rank is None else int(
+                        (self.covariate_rank < self.alpha.shape[1]).sum()),
                     boundary_tau_g=int((self.tau[:, 1] == 0).sum()) if self.details.get('model') == 'mixed' else None,
                     families=self.details.get('families'),
                     c2=spread(self.c2), tau_e=spread(self.tau[:, 0]), tau_g=spread(self.tau[:, 1]))
@@ -308,11 +313,14 @@ class NullModel:
     def write_table(self, path, names=None):
         """One tab-separated row per phenotype: its sample count, variance components, factors and fit."""
         names = [f'trait_{k}' for k in range(self.c2.size)] if names is None else list(names)
+        rank = self.covariate_rank
         with open(path, 'w', encoding='utf-8') as handle:
-            handle.write('trait\tn_observed\ttau_e\ttau_g\tc1\tc2\titerations\tconverged\n')
+            handle.write('trait\tn_observed\ttau_e\ttau_g\tc1\tc2\titerations\tconverged'
+                         + ('\tcovariate_rank\n' if rank is not None else '\n'))
             for k, name in enumerate(names):
                 handle.write(f'{name}\t{self.n_observed[k]}\t{self.tau[k, 0]:.17g}\t{self.tau[k, 1]:.17g}\t'
-                             f'{self.c1[k]:.17g}\t{self.c2[k]:.17g}\t{self.iterations[k]}\t{int(self.converged[k])}\n')
+                             f'{self.c1[k]:.17g}\t{self.c2[k]:.17g}\t{self.iterations[k]}\t{int(self.converged[k])}'
+                             + (f'\t{rank[k]}\n' if rank is not None else '\n'))
 
 
 def design_matrix(covariates, n):
@@ -328,6 +336,70 @@ def design_matrix(covariates, n):
     keep = diagonal >= diagonal.max() * math.sqrt(np.finfo(np.float64).eps)
     keep[0] = True
     return columns[:, keep], keep[1:] if covariates is not None else np.zeros(0, dtype=bool)
+
+
+# A covariate is left out of a phenotype's null model when the share of its sum of squares over the
+# phenotype's observed samples that the covariates before it leave unexplained (the squared pivot of the
+# unit-diagonal X_S'X_S's Cholesky factor) is below this. On voxel panels full-rank phenotypes stay near
+# 1e-4 and above; a covariate identical to another, or constant, on the observed samples falls to rounding
+# (~1e-15) or fails the factorisation.
+RANK_TOL = 1e-10
+
+
+def _identified_columns(xtx):
+    """Which columns of [1, covariates] each phenotype's observed samples identify: k x p bool.
+
+    xtx: X_S'X_S per phenotype (k x p x p). design_matrix's rule, per phenotype and in column order: a
+    column is dropped when, given the kept columns before it, what is left of it on S is below RANK_TOL of
+    its sum of squares there (a column that is zero on S, a multiple of the intercept there, or equal there
+    to an earlier one). One batched Cholesky pass settles the full-rank phenotypes, which keep everything;
+    only the others take the column-by-column pass.
+    """
+    import torch
+    k, p, _ = xtx.shape
+    d = torch.diagonal(xtx, dim1=-2, dim2=-1)
+    s = torch.where(d > 0, torch.rsqrt(torch.where(d > 0, d, torch.ones_like(d))), torch.zeros_like(d))
+    unit = xtx * s[:, :, None] * s[:, None, :]
+    keep = torch.ones(k, p, dtype=torch.bool, device=xtx.device)
+    factor, info = torch.linalg.cholesky_ex(unit)
+    pivot = torch.diagonal(factor, dim1=-2, dim2=-1) ** 2
+    suspect = (info != 0) | ~(pivot >= RANK_TOL).all(1) | ~(d > 0).all(1)
+    if not bool(suspect.any()):
+        return keep
+    rows = suspect.nonzero()[:, 0]
+    c, dr = unit[rows], d[rows]
+    low = torch.zeros_like(c)                 # the kept columns' factor; dropped rows and columns stay zero
+    kept = torch.ones(rows.numel(), p, dtype=torch.bool, device=xtx.device)
+    for j in range(p):
+        lj = low[:, j, :j]
+        rest = c[:, j, j] - (lj * lj).sum(1)
+        ok = (rest >= RANK_TOL) & (dr[:, j] > 0)
+        kept[:, j] = ok
+        root = torch.sqrt(torch.where(ok, rest, torch.ones_like(rest)))
+        low[:, j, j] = torch.where(ok, root, torch.zeros_like(root))
+        low[:, j, :j] = torch.where(ok[:, None], lj, torch.zeros_like(lj))
+        if j + 1 < p:
+            below = (c[:, j + 1:, j] - torch.einsum('bij,bj->bi', low[:, j + 1:, :j], lj)) / root[:, None]
+            low[:, j + 1:, j] = torch.where(ok[:, None], below, torch.zeros_like(below))
+    keep[rows] = kept
+    return keep
+
+
+def _kept_inverse(a, keep):
+    """The inverse of a (k x p x p, symmetric) over each phenotype's kept columns, zero in the dropped rows
+    and columns: (X_S' W X_S)^-1 of the design without the covariates S cannot identify, so alpha, P and the
+    traces are those of the fit that leaves them out. A phenotype whose weights are not finite (variance
+    components both fixed at zero) gets NaN, as the full-rank path's Cholesky gives it, rather than stopping
+    the batch."""
+    import torch
+    kf = keep.to(a.dtype)
+    inner = a * kf[:, :, None] * kf[:, None, :] + torch.diag_embed(1 - kf)
+    factor, info = torch.linalg.cholesky_ex(inner)
+    failed = info != 0
+    if bool(failed.any()):
+        factor = torch.where(failed[:, None, None], torch.eye(a.shape[1], dtype=a.dtype, device=a.device), factor)
+    inverse = torch.cholesky_inverse(factor) * kf[:, :, None] * kf[:, None, :]
+    return torch.where(failed[:, None, None], torch.full_like(inverse, float('nan')), inverse)
 
 
 def fit_null_model(phenotype, covariates=None, kinship: Kinship | None = None, *, device='cuda',
@@ -347,6 +419,13 @@ def fit_null_model(phenotype, covariates=None, kinship: Kinship | None = None, *
     e = n (y - X b) / (n - p) and c2 = n / (n - 1)), leaves the pseudo-phenotype
     NaN outside S and its SD over S: for a scan that tests each phenotype on its
     own samples (missing_phenotype='exact').
+
+    A phenotype whose observed samples cannot identify every column of
+    [1, covariates] (a covariate constant there, or equal there to another:
+    the masks of a voxel panel do this) is fitted without those columns,
+    exactly as with them dropped (_identified_columns); covariate_rank and
+    record()['rank_deficient'] report it. Full-rank phenotypes take the same
+    solves as before.
 
     The phenotype crosses to the device one block of columns at a time and
     everything else runs there: the checks, the fit, the boundary refits and
@@ -390,7 +469,7 @@ def fit_null_model(phenotype, covariates=None, kinship: Kinship | None = None, *
     out = dict(pseudo=None if whole else np.empty((n, traits), dtype=pseudo_dtype), sd=np.empty(traits),
                c1=np.empty(traits), c2=np.empty(traits), tau=np.empty((traits, 2)), alpha=np.empty((traits, p)),
                n_observed=np.empty(traits, np.int64), iterations=np.empty(traits, np.int64),
-               converged=np.empty(traits, bool))
+               converged=np.empty(traits, bool), rank=np.empty(traits, np.int64))
     for first in range(0, traits, trait_batch):
         stop = min(traits, first + trait_batch)
         y = (y_device[:, first:stop] if whole else
@@ -423,7 +502,7 @@ def fit_null_model(phenotype, covariates=None, kinship: Kinship | None = None, *
                      details=dict(model='ols', samples='own' if exact else 'all') if families is None else dict(
                          model='mixed', families=families.sizes, trait_batch=trait_batch,
                          samples='own' if exact else 'all'),
-                     pseudo_sd=out['sd'])
+                     pseudo_sd=out['sd'], covariate_rank=out['rank'])
 
 
 def _trait_batch(n, traits, p, families, device):
@@ -464,20 +543,26 @@ def _fit_unrelated(y, m, xt, exact=False):
     """
     import torch
     n, traits = y.shape
-    p = xt.shape[1]
     xtx = torch.einsum('nk,ni,nj->kij', m, xt, xt)
     xty = (m * y).T @ xt
-    alpha = torch.linalg.solve(xtx, xty.unsqueeze(-1)).squeeze(-1)
+    keep = _identified_columns(xtx)
+    deficient = ~keep.all(1)
+    alpha = torch.linalg.solve_ex(xtx, xty.unsqueeze(-1))[0].squeeze(-1)
+    if bool(deficient.any()):   # without the columns S cannot identify
+        alpha[deficient] = (_kept_inverse(xtx[deficient], keep[deficient])
+                            @ xty[deficient].unsqueeze(-1)).squeeze(-1)
+    rank = keep.sum(1)
     residual = (y - xt @ alpha.T) * m
     count = m.sum(0)
-    sigma2 = (residual ** 2).sum(0) / (count - p)
+    dof = count - rank.to(count.dtype)       # n - p for a full-rank phenotype, n - rank otherwise
+    sigma2 = (residual ** 2).sum(0) / dof
     size = count if exact else torch.full_like(count, n)
     # c1 = N sigma^2 / (n - p) and r = residual / sigma^2, so c1 r = N residual / (n - p).
-    c1 = size * sigma2 / (count - p)
-    return dict(pseudo=size * residual / (count - p), c1=c1, c2=size / (size - 1),
+    c1 = size * sigma2 / dof
+    return dict(pseudo=size * residual / dof, c1=c1, c2=size / (size - 1),
                 tau=torch.stack((sigma2, torch.zeros_like(sigma2)), 1), alpha=alpha,
                 iterations=torch.zeros(traits, dtype=torch.int64, device=y.device),
-                converged=torch.ones(traits, dtype=torch.bool, device=y.device))
+                converged=torch.ones(traits, dtype=torch.bool, device=y.device), rank=rank)
 
 
 class _Families:
@@ -602,7 +687,7 @@ def _fit_mixed(families, y, m, tol, max_iter, exact=False):
         else:
             fit = _ai_reml(families, y[:, columns], m[:, columns], fixed, tol, max_iter, exact)
             out['pseudo'][:, columns] = fit['pseudo']
-            for key in ('c1', 'c2', 'tau', 'alpha', 'iterations', 'converged'):
+            for key in ('c1', 'c2', 'tau', 'alpha', 'iterations', 'converged', 'rank'):
                 out[key][columns] = fit[key]
         # A component that ended below 1.01 tol is fixed at zero and the
         # phenotype refitted from the start, until no new one does.
@@ -642,7 +727,12 @@ def _ai_reml(families, y, m, fixed, tol, max_iter, exact=False):
         """
         w = torch.where(obs > 0, 1.0 / (tau[:, 0] + tau[:, 1] * lam), 0.0)
         xsx, sxsx, sxksx = families.gram([w, w * w, w * w * lam])
-        cov = torch.cholesky_inverse(torch.linalg.cholesky_ex(xsx)[0])
+        factor = torch.linalg.cholesky_ex(xsx)[0]
+        if any_deficient:   # their factor is not invertible: a placeholder, replaced below
+            factor = torch.where(deficient[:, None, None], torch.eye(factor.shape[1], **t), factor)
+        cov = torch.cholesky_inverse(factor)
+        if any_deficient:   # (X_S' Sigma^-1 X_S)^-1 over the columns S identifies (_identified_columns)
+            cov[deficient] = _kept_inverse(xsx[deficient], keep[deficient])
         alpha = (cov @ families.xt(w * yr).unsqueeze(-1)).squeeze(-1)
         py = w * (yr - families.x_times(alpha))
 
@@ -664,9 +754,15 @@ def _ai_reml(families, y, m, fixed, tol, max_iter, exact=False):
     mean_kin = (families.kin_diag[:, None] * m).sum(0) / count
     tau = torch.stack((variance / 2, variance / 2 / mean_kin), 1)
     tau = torch.where(fixed, torch.zeros_like(tau), tau)
-    # The starting alpha: OLS on the phenotype's samples.
+    # The starting alpha: OLS on the phenotype's samples, without the columns they cannot identify.
     xtx = torch.einsum('nk,ni,nj->kij', m, xt, xt)
-    alpha = torch.linalg.solve(xtx, torch.einsum('nk,ni->ki', m * y, xt).unsqueeze(-1)).squeeze(-1)
+    keep = _identified_columns(xtx)
+    deficient = ~keep.all(1)
+    any_deficient = bool(deficient.any())
+    xty = torch.einsum('nk,ni->ki', m * y, xt).unsqueeze(-1)
+    alpha = torch.linalg.solve_ex(xtx, xty)[0].squeeze(-1)
+    if any_deficient:
+        alpha[deficient] = (_kept_inverse(xtx[deficient], keep[deficient]) @ xty[deficient]).squeeze(-1)
 
     # One EM-type step at the starting tau.
     s0 = state(tau)
@@ -691,7 +787,9 @@ def _ai_reml(families, y, m, fixed, tol, max_iter, exact=False):
         eye = torch.eye(2, **t).expand(k, 2, 2)
         free = (~fixed).to(t['dtype'])
         ai = ai * free[:, :, None] * free[:, None, :] + eye * (1 - free)[:, :, None]
-        step = torch.linalg.solve(ai, (score * free).unsqueeze(-1)).squeeze(-1)
+        # solve_ex: a phenotype whose AI matrix is singular (a degenerate fit) gets a non-finite step and leaves
+        # the iteration below, instead of stopping the batch; the others' steps are solve's
+        step = torch.linalg.solve_ex(ai, (score * free).unsqueeze(-1))[0].squeeze(-1)
 
         def bounded(delta):
             new = tau0 + delta
@@ -714,7 +812,7 @@ def _ai_reml(families, y, m, fixed, tol, max_iter, exact=False):
             ((alpha - alpha0).abs() / (alpha.abs() + alpha0.abs() + tol)).amax(1),
             ((tau - tau0).abs() / (tau.abs() + tau0.abs() + tol)).amax(1))
         done = active & (2 * change < tol)
-        diverged = active & (tau.abs().amax(1) > tol ** -2)
+        diverged = active & ~(tau.abs().amax(1) <= tol ** -2)     # NaN counts as diverged
         converged |= done
         active &= ~(done | diverged)
         if not active.any():
@@ -736,4 +834,5 @@ def _ai_reml(families, y, m, fixed, tol, max_iter, exact=False):
     else:
         c1 = families.trace_all / final['tr_pk']
         c2 = c1 * (r ** 2).sum(0) / (n - 1)
-    return dict(pseudo=r * c1, c1=c1, c2=c2, tau=tau, alpha=alpha, iterations=iterations, converged=converged)
+    return dict(pseudo=r * c1, c1=c1, c2=c2, tau=tau, alpha=alpha, iterations=iterations, converged=converged,
+                rank=keep.sum(1))
