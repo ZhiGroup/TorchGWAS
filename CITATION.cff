@@ -1,6 +1,6 @@
 cff-version: 1.2.0
 title: "TorchGWAS: GPU-accelerated GWAS at scale"
-message: "If you use TorchGWAS, please cite the software release and accompanying application note."
+message: "If you use TorchGWAS, please cite the software release and the accompanying article in Bioinformatics Advances."
 type: software
 
 authors:
@@ -9,12 +9,12 @@ authors:
 
 repository-code: "https://github.com/ZhiGroup/TorchGWAS"
 license: MIT
-version: 1.1.0
+version: "1.1.0"
 date-released: 2026-09-17
 
 preferred-citation:
   type: article
-  title: "TorchGWAS: GPU-accelerated GWAS at scale"
+  title: "TorchGWAS 1.0: GPU-accelerated GWAS at scale"
   authors:
     - family-names: Zhao
       given-names: Xingzhong
@@ -28,6 +28,10 @@ preferred-citation:
       given-names: Cheng
     - family-names: Zhi
       given-names: Degui
+  journal: "Bioinformatics Advances"
   year: 2026
-  doi: "10.48550/arXiv.2604.21095"
-  url: "https://arxiv.org/abs/2604.21095"
+  volume: 6
+  issue: 1
+  start: "vbag310"
+  doi: "10.1093/bioadv/vbag310"
+  url: "https://academic.oup.com/bioinformaticsadvances/article/6/1/vbag310/8914805"
